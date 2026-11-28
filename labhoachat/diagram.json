@@ -1,0 +1,307 @@
+{
+  "version": 1,
+  "author": "Bảo Dương Huỳnh Gia",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 80,
+      "left": 160,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-breadboard-half",
+      "id": "bb1",
+      "top": 80,
+      "left": -180,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-dht22",
+      "id": "dht1",
+      "top": -120,
+      "left": -140,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay1",
+      "top": -124.6,
+      "left": 144,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-gas-sensor",
+      "id": "gas1",
+      "top": 300,
+      "left": -260,
+      "attrs": {
+        "ppm": "400"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led1",
+      "top": 320,
+      "left": -80,
+      "attrs": {
+        "color": "red"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": 311.15,
+      "left": -38.4,
+      "attrs": {
+        "value": "220"
+      }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "bz1",
+      "top": 320,
+      "left": 20,
+      "attrs": {
+        "volume": "1"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led2",
+      "top": 320,
+      "left": 100,
+      "attrs": {
+        "color": "blue"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r2",
+      "top": 320,
+      "left": 140,
+      "attrs": {
+        "value": "1000"
+      }
+    }
+  ],
+  "connections": [
+    [
+      "esp:TX",
+      "$serialMonitor:RX",
+      "",
+      []
+    ],
+    [
+      "esp:RX",
+      "$serialMonitor:TX",
+      "",
+      []
+    ],
+    [
+      "esp:3V3",
+      "bb1:tp.1",
+      "red",
+      [
+        "v-40",
+        "h-280",
+        "v100"
+      ]
+    ],
+    [
+      "esp:GND.2",
+      "bb1:tn.1",
+      "black",
+      [
+        "v-30",
+        "h-260",
+        "v100"
+      ]
+    ],
+    [
+      "bb1:tp.30",
+      "bb1:bp.30",
+      "red",
+      [
+        "h30",
+        "v120",
+        "h-30"
+      ]
+    ],
+    [
+      "bb1:tn.30",
+      "bb1:bn.30",
+      "black",
+      [
+        "h40",
+        "v120",
+        "h-40"
+      ]
+    ],
+    [
+      "dht1:VCC",
+      "esp:3V3",
+      "red",
+      [
+        "v0"
+      ]
+    ],
+    [
+      "dht1:GND",
+      "esp:GND.1",
+      "black",
+      [
+        "v0"
+      ]
+    ],
+    [
+      "gas1:VCC",
+      "bb1:bp.2",
+      "red",
+      [
+        "v0"
+      ]
+    ],
+    [
+      "gas1:GND",
+      "bb1:bn.2",
+      "black",
+      [
+        "v0"
+      ]
+    ],
+    [
+      "gas1:AOUT",
+      "esp:34",
+      "green",
+      [
+        "v0"
+      ]
+    ],
+    [
+      "relay1:VCC",
+      "bb1:tp.25",
+      "red",
+      [
+        "v-0",
+        "h-220",
+        "v110"
+      ]
+    ],
+    [
+      "relay1:GND",
+      "bb1:tn.25",
+      "black",
+      [
+        "v-0",
+        "h-210",
+        "v110"
+      ]
+    ],
+    [
+      "relay1:COM",
+      "bb1:tp.22",
+      "red",
+      [
+        "v-40",
+        "h-220",
+        "v120"
+      ]
+    ],
+    [
+      "dht1:SDA",
+      "esp:14",
+      "green",
+      [
+        "v-10",
+        "h360",
+        "v200",
+        "h-80"
+      ]
+    ],
+    [
+      "relay1:IN",
+      "esp:27",
+      "orange",
+      [
+        "h0",
+        "v-1",
+        "h-60"
+      ]
+    ],
+    [
+      "r2:2",
+      "led2:A",
+      "orange",
+      [
+        "v36",
+        "h0"
+      ]
+    ],
+    [
+      "led2:C",
+      "bb1:bn.24",
+      "black",
+      [
+        "v-60"
+      ]
+    ],
+    [
+      "esp:26",
+      "r2:1",
+      "blue",
+      [
+        "h110",
+        "v200",
+        "h-100"
+      ]
+    ],
+    [
+      "esp:25",
+      "bz1:2",
+      "cyan",
+      [
+        "h120",
+        "v220",
+        "h-240"
+      ]
+    ],
+    [
+      "bz1:1",
+      "bb1:bn.18",
+      "black",
+      [
+        "v-60"
+      ]
+    ],
+    [
+      "esp:33",
+      "r1:1",
+      "red",
+      [
+        "h140",
+        "v240",
+        "h-340"
+      ]
+    ],
+    [
+      "r1:2",
+      "led1:A",
+      "red",
+      [
+        "v45",
+        "h0"
+      ]
+    ],
+    [
+      "led1:C",
+      "bb1:bn.10",
+      "black",
+      [
+        "v-60"
+      ]
+    ]
+  ],
+  "dependencies": {}
+}
