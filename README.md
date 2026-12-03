@@ -18,7 +18,7 @@
 - `diagram.json` – mạch mô phỏng Wokwi
 - `libraries.txt` – thư viện: DHT sensor library for ESPx, PubSubClient
 - `wokwi.toml` – cấu hình Wokwi
-- `nodered/flow_canhbao.json` – flow Node-RED (nếu có)
+- `nodered/flow_canhbao.json` – flow Node-RED
 
 ## Cách chạy mô phỏng
 1. Cài VS Code + extension **Wokwi Simulator** và **Arduino CLI**.
