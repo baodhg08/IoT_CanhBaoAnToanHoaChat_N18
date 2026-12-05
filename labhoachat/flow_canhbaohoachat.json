@@ -1,6 +1,6 @@
 [
     {
-        "id": "tab_v2",
+        "id": "tab",
         "type": "tab",
         "label": "Canh Bao Hoa Chat",
         "disabled": false,
@@ -8,15 +8,15 @@
         "env": [
             {
                 "name": "CHAT_ID",
-                "value": "8948430630",
+                "value": "123456789",
                 "type": "str"
             }
         ]
     },
     {
-        "id": "mqtt_in_v2",
+        "id": "mqtt_in",
         "type": "mqtt in",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Nhận iot/labhoachat/#",
         "topic": "iot/labhoachat/#",
         "qos": "0",
@@ -30,15 +30,15 @@
         "y": 200,
         "wires": [
             [
-                "fn_log_v2",
-                "fn_state_v2"
+                "fn_log",
+                "fn_state"
             ]
         ]
     },
     {
-        "id": "fn_log_v2",
+        "id": "fn_log",
         "type": "function",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Dinh dang log",
         "func": "// ===== Định dạng log + ghi nhận lệnh relay gần nhất =====\n// Ngõ ra 1: dòng log ghi file | Ngõ ra 2: dòng log hiển thị trên Dashboard web\nconst now = new Date().toLocaleString('vi-VN');\nlet v = msg.payload;\nlet line, kind = 'info', text;\n\nif (msg.topic === 'iot/labhoachat/data' && v !== null && typeof v === 'object') {\n    line = 'temp=' + v.temp + 'C gas=' + v.gas + ' alarm=' + v.alarm;\n    text = line; kind = 'data';\n} else {\n    if (v !== null && typeof v === 'object') v = JSON.stringify(v);\n    line = msg.topic + ': ' + v;\n    text = msg.topic.replace('iot/labhoachat/', '') + ': ' + v;\n    kind = (msg.topic.indexOf('/cmd/') >= 0) ? 'cmd' : (msg.topic.indexOf('/status') >= 0 ? 'status' : 'info');\n}\n\n// Ghi nhớ lệnh relay gần nhất (kể cả lệnh từ Dashboard / Telegram / rule) để Dashboard và lệnh /status báo đúng\nif (msg.topic === 'iot/labhoachat/cmd/relay') {\n    const s = String(v).trim().toUpperCase();\n    flow.set('relayCmd', (s === '1' || s === 'ON') ? 'ON' : 'OFF');\n}\n\nreturn [{ payload: '[' + now + '] ' + line + '\\n' },\n        { payload: { type: 'log', kind: kind, text: text } }];\n",
         "outputs": 2,
@@ -51,17 +51,17 @@
         "y": 100,
         "wires": [
             [
-                "file_log_v2"
+                "file_log"
             ],
             [
-                "fn_feed_v2"
+                "fn_feed"
             ]
         ]
     },
     {
-        "id": "file_log_v2",
+        "id": "file_log",
         "type": "file",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Ghi log su kien",
         "filename": "C:\\nodered-logs\\canhbaohoachat.log",
         "filenameType": "str",
@@ -76,9 +76,9 @@
         ]
     },
     {
-        "id": "fn_state_v2",
+        "id": "fn_state",
         "type": "function",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Xu ly trang thai (state machine)",
         "func": "// ===== Xử lý trạng thái (state machine 3 mức) — Tầng 3 Middleware =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nconst TEMP_WARN = 30, TEMP_OK = 29;      // nhiệt độ: vào mức CHÚ Ý / chỉ về BÌNH THƯỜNG khi xuống dưới mức này (vùng trễ)\nconst REMIND_MS = 60000;                 // nhắc lại mỗi 60 giây khi NGUY HIỂM kéo dài\nconst NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\n\nif (msg.topic !== 'iot/labhoachat/data') return null;\n\nlet d = msg.payload;\nif (typeof d === 'string') {\n    try { d = JSON.parse(d); } catch (e) { node.warn('JSON không hợp lệ: ' + d); return null; }\n}\nconst gas = Number(d.gas), temp = Number(d.temp), esp = Number(d.alarm) === 1;\nif (isNaN(gas) || isNaN(temp)) return null;\n\n// Ngưỡng NGUY HIỂM do ESP32 gửi kèm (thr). Middleware tự suy ra ngưỡng CHÚ Ý = 75% và ngưỡng về bình thường = 70%\n// -> khi hiệu chỉnh cảm biến chỉ cần đổi 1 hằng số trong firmware, không phải sửa lại Node-RED.\nconst thr = Number(d.thr) > 0 ? Number(d.thr) : 2000;\nconst GAS_WARN = thr * 0.75, GAS_OK = thr * 0.70;\n\nconst now = Date.now();\nconst stamp = new Date(now).toLocaleString('vi-VN');\nconst tg  = (text) => ({ payload: { chatId: CHAT_ID, type: 'message', content: text } });\nconst cmd = (v) => ({ topic: 'iot/labhoachat/cmd/relay', payload: v });\nconst ev  = (kind, text) => ({ payload: { type: 'log', kind: kind, text: text } });\n\n// 1) Xác định mức hiện tại (có vùng trễ để không nhảy qua lại)\nlet cur = flow.get('level');\nif (cur === undefined) cur = 0;\nlet level;\nif (esp) level = 2;                                                    // ESP32 đã vượt ngưỡng nguy hiểm\nelse if (gas >= GAS_WARN || temp >= TEMP_WARN) level = 1;\nelse if (cur >= 1 && (gas >= GAS_OK || temp >= TEMP_OK)) level = 1;   // vùng trễ\nelse level = 0;\nflow.set('gas', gas);\nflow.set('temp', temp);\nflow.set('level', level);\n\nconst tgs = [], cmds = [], evs = [];\n\n// Bản tin retained (broker lưu lại) chỉ dùng để hiển thị, không kích hoạt hành động\nif (msg.retain !== true) {\n\n    // 2) Thiết bị hoạt động trở lại sau khi mất kết nối\n    if (flow.get('deviceOffline') === true) {\n        flow.set('deviceOffline', false);\n        tgs.push(tg('✅ ESP32 đã kết nối lại, dữ liệu hoạt động trở lại (' + stamp + ').'));\n        evs.push(ev('ok', 'Thiết bị đã kết nối lại, dữ liệu hoạt động trở lại'));\n    }\n\n    // 3) Chuyển mức -> thông báo + điều khiển\n    let last = flow.get('announced');\n    if (last === undefined) last = 0;\n    if (level !== last) {\n        flow.set('announced', level);\n        let summary = '', summaryShort = '';\n        if (last === 2) {\n            const inc = flow.get('incident');\n            if (inc) {\n                const sec = Math.round((now - inc.start) / 1000);\n                const pg = Math.max(inc.peakGas, gas), pt = Math.max(inc.peakTemp, temp);\n                summary = '\\n📋 Tóm tắt sự cố: kéo dài ' + sec + ' giây, khí cao nhất ' + pg + ', nhiệt độ cao nhất ' + pt + '°C';\n                summaryShort = ' — sự cố kéo dài ' + sec + ' giây, khí cao nhất ' + pg + ', nhiệt độ cao nhất ' + pt + '°C';\n                flow.set('incident', null);\n                flow.set('incidentCount', (flow.get('incidentCount') || 0) + 1);\n            }\n        }\n        const info = '\\nKhí: ' + gas + ' | Nhiệt độ: ' + temp + '°C\\nThời gian: ' + stamp;\n        const infoShort = ' (khí ' + gas + ', nhiệt độ ' + temp + '°C)';\n\n        if (level === 2) {\n            flow.set('incident', { start: now, peakGas: gas, peakTemp: temp, lastRemind: now });\n            tgs.push(tg('🚨 NGUY HIỂM — CẢNH BÁO HÓA CHẤT!' + info + '\\nNode-RED đã gửi lệnh bật quạt hút.'));\n            cmds.push(cmd('ON'));\n            evs.push(ev('alert', 'NGUY HIỂM' + infoShort + ' → gửi Telegram + lệnh bật quạt'));\n        } else if (level === 1) {\n            if (last === 0) {\n                tgs.push(tg('⚠️ CHÚ Ý: chỉ số đang tăng cao, chưa vượt ngưỡng nguy hiểm.' + info + '\\nNode-RED đã bật quạt thông gió sớm.'));\n                cmds.push(cmd('ON'));\n                evs.push(ev('warn', 'CHÚ Ý' + infoShort + ' → gửi Telegram + bật quạt sớm'));\n            } else {\n                tgs.push(tg('⬇️ Đã giảm từ NGUY HIỂM xuống CHÚ Ý, quạt vẫn tiếp tục chạy.' + info + summary));\n                evs.push(ev('warn', 'Giảm từ NGUY HIỂM xuống CHÚ Ý' + infoShort + summaryShort));\n            }\n        } else {\n            tgs.push(tg('✅ Đã trở lại BÌNH THƯỜNG.' + info + summary + '\\nNode-RED đã gửi lệnh tắt quạt.'));\n            cmds.push(cmd('OFF'));\n            evs.push(ev('ok', 'Trở lại BÌNH THƯỜNG' + infoShort + summaryShort + ' → gửi lệnh tắt quạt'));\n        }\n    } else if (level === 2) {\n        // 4) NGUY HIỂM kéo dài: cập nhật đỉnh và nhắc lại định kỳ\n        const inc = flow.get('incident');\n        if (inc) {\n            inc.peakGas = Math.max(inc.peakGas, gas);\n            inc.peakTemp = Math.max(inc.peakTemp, temp);\n            if (now - inc.lastRemind >= REMIND_MS) {\n                inc.lastRemind = now;\n                const sec = Math.round((now - inc.start) / 1000);\n                tgs.push(tg('⏰ NHẮC LẠI: sự cố NGUY HIỂM đã kéo dài ' + sec +\n                            ' giây, chưa trở lại bình thường.\\nKhí: ' + gas + ' | Nhiệt độ: ' + temp + '°C'));\n                evs.push(ev('alert', 'NHẮC LẠI: sự cố NGUY HIỂM kéo dài ' + sec + ' giây, chưa xử lý xong'));\n            }\n            flow.set('incident', inc);\n        }\n    }\n}\n\n// Ngõ ra: 1 = Telegram, 2 = lệnh MQTT, 3 = Dashboard web, 4 = tín hiệu \"còn sống\" cho watchdog\nfor (const m of tgs)  node.send([m, null, null, null]);\nfor (const m of cmds) node.send([null, m, null, null]);\nfor (const m of evs)  node.send([null, null, m, null]);\n\nnode.status({ fill: ['green', 'yellow', 'red'][level], shape: 'dot',\n              text: NAMES[level] + ' | G=' + gas + ' T=' + temp });\n\nreturn [null, null,\n        { payload: { type: 'data', gas: gas, temp: temp, thr: thr, level: level } },\n        { payload: 'data' }];\n",
         "outputs": 4,
@@ -91,13 +91,13 @@
         "y": 300,
         "wires": [
             [
-                "tg_sender_v2"
+                "tg_sender"
             ],
             [
-                "mqtt_out_v2"
+                "mqtt_out"
             ],
             [
-                "fn_feed_v2"
+                "fn_feed"
             ],
             [
                 "wd_trigger"
@@ -107,7 +107,7 @@
     {
         "id": "wd_trigger",
         "type": "trigger",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Watchdog 15s",
         "op1": "",
         "op2": "offline",
@@ -125,14 +125,14 @@
         "y": 400,
         "wires": [
             [
-                "fn_offline_v2"
+                "fn_offline"
             ]
         ]
     },
     {
-        "id": "fn_offline_v2",
+        "id": "fn_offline",
         "type": "function",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Bao mat ket noi",
         "func": "// ===== Tình huống bất thường: mất dữ liệu từ thiết bị (watchdog 15 giây) =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nif (flow.get('deviceOffline') === true) return null;   // đã báo rồi, không báo lặp\nflow.set('deviceOffline', true);\nconst stamp = new Date().toLocaleString('vi-VN');\nnode.send([null, { payload: { type: 'log', kind: 'alert', text: 'MẤT KẾT NỐI THIẾT BỊ: không nhận dữ liệu quá 15 giây → gửi Telegram' } }]);\nreturn [\n    { payload: { chatId: CHAT_ID, type: 'message',\n        content: '⚠️ MẤT KẾT NỐI THIẾT BỊ\\nESP32 không gửi dữ liệu quá 15 giây (mất mạng hoặc lỗi cảm biến).\\nThời gian: ' + stamp +\n                 '\\nNếu thiết bị chỉ mất mạng, đèn/còi/quạt tại chỗ vẫn hoạt động theo ngưỡng trên ESP32.' } },\n    { payload: { type: 'online', online: false } }\n];\n",
         "outputs": 2,
@@ -145,17 +145,17 @@
         "y": 400,
         "wires": [
             [
-                "tg_sender_v2"
+                "tg_sender"
             ],
             [
-                "fn_feed_v2"
+                "fn_feed"
             ]
         ]
     },
     {
-        "id": "tg_sender_v2",
+        "id": "tg_sender",
         "type": "telegram sender",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Telegram sender",
         "bot": "942df3873e68f8d2",
         "haserroroutput": false,
@@ -167,9 +167,9 @@
         ]
     },
     {
-        "id": "tg_rx_v2",
+        "id": "tg_rx",
         "type": "telegram receiver",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Nhan lenh Telegram",
         "bot": "942df3873e68f8d2",
         "saveDataDir": "",
@@ -182,15 +182,15 @@
         "y": 560,
         "wires": [
             [
-                "fn_tgcmd_v2"
+                "fn_tgcmd"
             ],
             []
         ]
     },
     {
-        "id": "fn_tgcmd_v2",
+        "id": "fn_tgcmd",
         "type": "function",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Dieu khien qua Telegram",
         "func": "// ===== Điều khiển hai chiều qua Telegram =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nconst p = msg.payload || {};\nif (p.type !== 'message' || typeof p.content !== 'string') return null;\n\n// Chỉ người quản lý (đúng chat ID) mới được điều khiển\nif (Number(p.chatId) !== CHAT_ID) {\n    return [{ payload: { chatId: p.chatId, type: 'message', content: '⛔ Bạn không có quyền điều khiển hệ thống này.' } }, null];\n}\n\nconst text = p.content.trim().toLowerCase().replace(/_/g, ' ').replace(/@\\w+/, '').trim();\nconst NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\nconst reply = (t, command) => [{ payload: { chatId: CHAT_ID, type: 'message', content: t } }, command || null];\n\nif (text === '/status') {\n    const level = flow.get('level');\n    if (level === undefined) return reply('Chưa nhận được dữ liệu từ thiết bị.');\n    const relay = (level === 2 || flow.get('relayCmd') === 'ON') ? 'BẬT' : 'TẮT';\n    const online = flow.get('deviceOffline') === true ? 'MẤT KẾT NỐI' : 'Hoạt động';\n    return reply('📊 TRẠNG THÁI HỆ THỐNG\\nThiết bị: ' + online + '\\nMức: ' + NAMES[level] +\n                 '\\nKhí: ' + flow.get('gas') + '\\nNhiệt độ: ' + flow.get('temp') + '°C\\nQuạt hút: ' + relay +\n                 '\\nSố sự cố đã ghi nhận: ' + (flow.get('incidentCount') || 0));\n}\nif (text === '/quat on') {\n    return reply('🌀 Đã gửi lệnh BẬT quạt hút.', { topic: 'iot/labhoachat/cmd/relay', payload: 'ON' });\n}\nif (text === '/quat off') {\n    const danger = flow.get('level') === 2;\n    return reply(danger ? '⚠️ Đang ở mức NGUY HIỂM nên ESP32 vẫn giữ quạt BẬT để đảm bảo an toàn (lệnh tắt đã gửi, sẽ có hiệu lực khi hết nguy hiểm).'\n                        : '🌀 Đã gửi lệnh TẮT quạt hút.',\n                 { topic: 'iot/labhoachat/cmd/relay', payload: 'OFF' });\n}\nif (text === '/tatcoi') {\n    return reply('🔕 Đã gửi lệnh tắt còi tạm thời.', { topic: 'iot/labhoachat/cmd/silence', payload: '1' });\n}\nif (text === '/help' || text === '/start') {\n    return reply('Các lệnh:\\n/status — xem trạng thái\\n/quat_on — bật quạt\\n/quat_off — tắt quạt\\n/tatcoi — tắt còi tạm thời\\n/help — danh sách lệnh');\n}\nreturn reply('Lệnh không hợp lệ. Gõ /help để xem danh sách lệnh.');\n",
         "outputs": 2,
@@ -203,17 +203,17 @@
         "y": 560,
         "wires": [
             [
-                "tg_sender_v2"
+                "tg_sender"
             ],
             [
-                "mqtt_out_v2"
+                "mqtt_out"
             ]
         ]
     },
     {
-        "id": "mqtt_out_v2",
+        "id": "mqtt_out",
         "type": "mqtt out",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Gui lenh xuong ESP32",
         "topic": "",
         "qos": "0",
@@ -229,9 +229,9 @@
         "wires": []
     },
     {
-        "id": "http_in_v2",
+        "id": "http_in",
         "type": "http in",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "",
         "url": "/dashboard",
         "method": "get",
@@ -241,14 +241,14 @@
         "y": 760,
         "wires": [
             [
-                "tpl_v2"
+                "tpl"
             ]
         ]
     },
     {
-        "id": "tpl_v2",
+        "id": "tpl",
         "type": "template",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Trang Dashboard (HTML)",
         "field": "payload",
         "fieldType": "msg",
@@ -260,14 +260,14 @@
         "y": 760,
         "wires": [
             [
-                "http_resp_v2"
+                "http_resp"
             ]
         ]
     },
     {
-        "id": "http_resp_v2",
+        "id": "http_resp",
         "type": "http response",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "",
         "statusCode": "200",
         "headers": {
@@ -278,24 +278,24 @@
         "wires": []
     },
     {
-        "id": "ws_in_v2",
+        "id": "ws_in",
         "type": "websocket in",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Trang Dashboard gui len",
-        "server": "ws_cfg_v2",
+        "server": "ws_cfg",
         "client": "",
         "x": 170,
         "y": 860,
         "wires": [
             [
-                "fn_wsin_v2"
+                "fn_wsin"
             ]
         ]
     },
     {
-        "id": "fn_wsin_v2",
+        "id": "fn_wsin",
         "type": "function",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Dashboard: nhan yeu cau/lenh",
         "func": "// ===== Dashboard web: nhận yêu cầu / lệnh từ trang =====\n// Ngõ ra 1: trả dữ liệu cho đúng trang vừa mở (giữ _session) | Ngõ ra 2: lệnh MQTT xuống ESP32\nlet p = msg.payload;\nif (typeof p === 'string') { try { p = JSON.parse(p); } catch (e) { return null; } }\nif (!p || typeof p !== 'object') return null;\n\nif (p.cmd === 'hello') {\n    const last = flow.get('last') || null;\n    return [{ _session: msg._session,\n              payload: { t: 'snap', now: Date.now(), last: last,\n                         hist: flow.get('hist') || [], logs: flow.get('logs') || [] } }, null];\n}\nif (p.cmd === 'relay' && (p.v === 'ON' || p.v === 'OFF')) {\n    return [null, { topic: 'iot/labhoachat/cmd/relay', payload: p.v }];\n}\nif (p.cmd === 'silence') {\n    return [null, { topic: 'iot/labhoachat/cmd/silence', payload: '1' }];\n}\nreturn null;\n",
         "outputs": 2,
@@ -308,17 +308,17 @@
         "y": 860,
         "wires": [
             [
-                "ws_out_v2"
+                "ws_out"
             ],
             [
-                "mqtt_out_v2"
+                "mqtt_out"
             ]
         ]
     },
     {
-        "id": "fn_feed_v2",
+        "id": "fn_feed",
         "type": "function",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Dashboard: cap du lieu",
         "func": "// ===== Dashboard web: cấp dữ liệu (gom lịch sử + phát tới trang) =====\nconst MAXH = 300, MAXL = 500;\nconst p = msg.payload || {};\n\nif (p.type === 'data') {\n    const ts = Date.now();\n    const hist = flow.get('hist') || [];\n    hist.push({ ts: ts, gas: p.gas, temp: p.temp });\n    while (hist.length > MAXH) hist.shift();\n    flow.set('hist', hist);\n    const out = { t: 'data', ts: ts, gas: p.gas, temp: p.temp, thr: p.thr, level: p.level,\n                  online: true, relay: (p.level === 2 || flow.get('relayCmd') === 'ON'),\n                  incidents: flow.get('incidentCount') || 0 };\n    flow.set('last', out);\n    return { payload: out };\n}\nif (p.type === 'log') {\n    const rec = { t: 'log', ts: Date.now(), kind: p.kind || 'info', text: String(p.text) };\n    const logs = flow.get('logs') || [];\n    logs.push(rec);\n    while (logs.length > MAXL) logs.shift();\n    flow.set('logs', logs);\n    return { payload: rec };\n}\nif (p.type === 'online') {\n    const last = flow.get('last');\n    if (last) { last.online = p.online; flow.set('last', last); }\n    return { payload: { t: 'online', online: p.online } };\n}\nreturn null;\n",
         "outputs": 1,
@@ -331,16 +331,16 @@
         "y": 300,
         "wires": [
             [
-                "ws_out_v2"
+                "ws_out"
             ]
         ]
     },
     {
-        "id": "ws_out_v2",
+        "id": "ws_out",
         "type": "websocket out",
-        "z": "tab_v2",
+        "z": "tab",
         "name": "Phat toi Dashboard",
-        "server": "ws_cfg_v2",
+        "server": "ws_cfg",
         "client": "",
         "x": 990,
         "y": 860,
@@ -406,7 +406,7 @@
         "verboselogging": false
     },
     {
-        "id": "ws_cfg_v2",
+        "id": "ws_cfg",
         "type": "websocket-listener",
         "path": "/ws/canhbao",
         "wholemsg": "false"
@@ -432,7 +432,7 @@
         "caEnv": ""
     },
     {
-        "id": "1fab851055099680",
+        "id": "5d6fedd5ce08d93d",
         "type": "global-config",
         "env": [],
         "modules": {
