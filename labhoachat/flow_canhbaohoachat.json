@@ -1,351 +1,442 @@
 [
-  {
-    "id": "tab_v2",
-    "type": "tab",
-    "label": "Canh Bao Hoa Chat v2",
-    "disabled": false,
-    "info": "Tầng 3 Middleware: state machine 3 mức, watchdog, nhắc lại, điều khiển Telegram. Dashboard web toàn màn hình tại /dashboard.",
-    "env": [
-      {
-        "name": "CHAT_ID",
-        "value": "123456789",
-        "type": "str"
-      }
-    ]
-  },
-  {
-    "id": "mqtt_in_v2",
-    "type": "mqtt in",
-    "z": "tab_v2",
-    "name": "Nhận iot/labhoachat/#",
-    "topic": "iot/labhoachat/#",
-    "qos": "0",
-    "datatype": "auto-detect",
-    "broker": "",
-    "nl": false,
-    "rap": true,
-    "rh": 0,
-    "inputs": 0,
-    "x": 170,
-    "y": 200,
-    "wires": [
-      [
-        "fn_log_v2",
-        "fn_state_v2"
-      ]
-    ]
-  },
-  {
-    "id": "fn_log_v2",
-    "type": "function",
-    "z": "tab_v2",
-    "name": "Dinh dang log",
-    "func": "// ===== Định dạng log + ghi nhận lệnh relay gần nhất =====\n// Ngõ ra 1: dòng log ghi file | Ngõ ra 2: dòng log hiển thị trên Dashboard web\nconst now = new Date().toLocaleString('vi-VN');\nlet v = msg.payload;\nlet line, kind = 'info', text;\n\nif (msg.topic === 'iot/labhoachat/data' && v !== null && typeof v === 'object') {\n    line = 'temp=' + v.temp + 'C gas=' + v.gas + ' alarm=' + v.alarm;\n    text = line; kind = 'data';\n} else {\n    if (v !== null && typeof v === 'object') v = JSON.stringify(v);\n    line = msg.topic + ': ' + v;\n    text = msg.topic.replace('iot/labhoachat/', '') + ': ' + v;\n    kind = (msg.topic.indexOf('/cmd/') >= 0) ? 'cmd' : (msg.topic.indexOf('/status') >= 0 ? 'status' : 'info');\n}\n\n// Ghi nhớ lệnh relay gần nhất (kể cả lệnh từ Dashboard / Telegram / rule) để Dashboard và lệnh /status báo đúng\nif (msg.topic === 'iot/labhoachat/cmd/relay') {\n    const s = String(v).trim().toUpperCase();\n    flow.set('relayCmd', (s === '1' || s === 'ON') ? 'ON' : 'OFF');\n}\n\nreturn [{ payload: '[' + now + '] ' + line + '\\n' },\n        { payload: { type: 'log', kind: kind, text: text } }];\n",
-    "outputs": 2,
-    "timeout": 0,
-    "noerr": 0,
-    "initialize": "",
-    "finalize": "",
-    "libs": [],
-    "x": 400,
-    "y": 100,
-    "wires": [
-      [
-        "file_log_v2"
-      ],
-      [
-        "fn_feed_v2"
-      ]
-    ]
-  },
-  {
-    "id": "file_log_v2",
-    "type": "file",
-    "z": "tab_v2",
-    "name": "Ghi log su kien",
-    "filename": "C:\\nodered-logs\\canhbaohoachat.log",
-    "filenameType": "str",
-    "appendNewline": false,
-    "createDir": true,
-    "overwriteFile": "false",
-    "encoding": "none",
-    "x": 650,
-    "y": 60,
-    "wires": [
-      []
-    ]
-  },
-  {
-    "id": "fn_state_v2",
-    "type": "function",
-    "z": "tab_v2",
-    "name": "Xu ly trang thai (state machine)",
-    "func": "// ===== Xử lý trạng thái (state machine 3 mức) — Tầng 3 Middleware =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nconst TEMP_WARN = 30, TEMP_OK = 29;      // nhiệt độ: vào mức CHÚ Ý / chỉ về BÌNH THƯỜNG khi xuống dưới mức này (vùng trễ)\nconst REMIND_MS = 60000;                 // nhắc lại mỗi 60 giây khi NGUY HIỂM kéo dài\nconst NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\n\nif (msg.topic !== 'iot/labhoachat/data') return null;\n\nlet d = msg.payload;\nif (typeof d === 'string') {\n    try { d = JSON.parse(d); } catch (e) { node.warn('JSON không hợp lệ: ' + d); return null; }\n}\nconst gas = Number(d.gas), temp = Number(d.temp), esp = Number(d.alarm) === 1;\nif (isNaN(gas) || isNaN(temp)) return null;\n\n// Ngưỡng NGUY HIỂM do ESP32 gửi kèm (thr). Middleware tự suy ra ngưỡng CHÚ Ý = 75% và ngưỡng về bình thường = 70%\n// -> khi hiệu chỉnh cảm biến chỉ cần đổi 1 hằng số trong firmware, không phải sửa lại Node-RED.\nconst thr = Number(d.thr) > 0 ? Number(d.thr) : 2000;\nconst GAS_WARN = thr * 0.75, GAS_OK = thr * 0.70;\n\nconst now = Date.now();\nconst stamp = new Date(now).toLocaleString('vi-VN');\nconst tg  = (text) => ({ payload: { chatId: CHAT_ID, type: 'message', content: text } });\nconst cmd = (v) => ({ topic: 'iot/labhoachat/cmd/relay', payload: v });\nconst ev  = (kind, text) => ({ payload: { type: 'log', kind: kind, text: text } });\n\n// 1) Xác định mức hiện tại (có vùng trễ để không nhảy qua lại)\nlet cur = flow.get('level');\nif (cur === undefined) cur = 0;\nlet level;\nif (esp) level = 2;                                                    // ESP32 đã vượt ngưỡng nguy hiểm\nelse if (gas >= GAS_WARN || temp >= TEMP_WARN) level = 1;\nelse if (cur >= 1 && (gas >= GAS_OK || temp >= TEMP_OK)) level = 1;   // vùng trễ\nelse level = 0;\nflow.set('gas', gas);\nflow.set('temp', temp);\nflow.set('level', level);\n\nconst tgs = [], cmds = [], evs = [];\n\n// Bản tin retained (broker lưu lại) chỉ dùng để hiển thị, không kích hoạt hành động\nif (msg.retain !== true) {\n\n    // 2) Thiết bị hoạt động trở lại sau khi mất kết nối\n    if (flow.get('deviceOffline') === true) {\n        flow.set('deviceOffline', false);\n        tgs.push(tg('✅ ESP32 đã kết nối lại, dữ liệu hoạt động trở lại (' + stamp + ').'));\n        evs.push(ev('ok', 'Thiết bị đã kết nối lại, dữ liệu hoạt động trở lại'));\n    }\n\n    // 3) Chuyển mức -> thông báo + điều khiển\n    let last = flow.get('announced');\n    if (last === undefined) last = 0;\n    if (level !== last) {\n        flow.set('announced', level);\n        let summary = '', summaryShort = '';\n        if (last === 2) {\n            const inc = flow.get('incident');\n            if (inc) {\n                const sec = Math.round((now - inc.start) / 1000);\n                const pg = Math.max(inc.peakGas, gas), pt = Math.max(inc.peakTemp, temp);\n                summary = '\\n📋 Tóm tắt sự cố: kéo dài ' + sec + ' giây, khí cao nhất ' + pg + ', nhiệt độ cao nhất ' + pt + '°C';\n                summaryShort = ' — sự cố kéo dài ' + sec + ' giây, khí cao nhất ' + pg + ', nhiệt độ cao nhất ' + pt + '°C';\n                flow.set('incident', null);\n                flow.set('incidentCount', (flow.get('incidentCount') || 0) + 1);\n            }\n        }\n        const info = '\\nKhí: ' + gas + ' | Nhiệt độ: ' + temp + '°C\\nThời gian: ' + stamp;\n        const infoShort = ' (khí ' + gas + ', nhiệt độ ' + temp + '°C)';\n\n        if (level === 2) {\n            flow.set('incident', { start: now, peakGas: gas, peakTemp: temp, lastRemind: now });\n            tgs.push(tg('🚨 NGUY HIỂM — CẢNH BÁO HÓA CHẤT!' + info + '\\nNode-RED đã gửi lệnh bật quạt hút.'));\n            cmds.push(cmd('ON'));\n            evs.push(ev('alert', 'NGUY HIỂM' + infoShort + ' → gửi Telegram + lệnh bật quạt'));\n        } else if (level === 1) {\n            if (last === 0) {\n                tgs.push(tg('⚠️ CHÚ Ý: chỉ số đang tăng cao, chưa vượt ngưỡng nguy hiểm.' + info + '\\nNode-RED đã bật quạt thông gió sớm.'));\n                cmds.push(cmd('ON'));\n                evs.push(ev('warn', 'CHÚ Ý' + infoShort + ' → gửi Telegram + bật quạt sớm'));\n            } else {\n                tgs.push(tg('⬇️ Đã giảm từ NGUY HIỂM xuống CHÚ Ý, quạt vẫn tiếp tục chạy.' + info + summary));\n                evs.push(ev('warn', 'Giảm từ NGUY HIỂM xuống CHÚ Ý' + infoShort + summaryShort));\n            }\n        } else {\n            tgs.push(tg('✅ Đã trở lại BÌNH THƯỜNG.' + info + summary + '\\nNode-RED đã gửi lệnh tắt quạt.'));\n            cmds.push(cmd('OFF'));\n            evs.push(ev('ok', 'Trở lại BÌNH THƯỜNG' + infoShort + summaryShort + ' → gửi lệnh tắt quạt'));\n        }\n    } else if (level === 2) {\n        // 4) NGUY HIỂM kéo dài: cập nhật đỉnh và nhắc lại định kỳ\n        const inc = flow.get('incident');\n        if (inc) {\n            inc.peakGas = Math.max(inc.peakGas, gas);\n            inc.peakTemp = Math.max(inc.peakTemp, temp);\n            if (now - inc.lastRemind >= REMIND_MS) {\n                inc.lastRemind = now;\n                const sec = Math.round((now - inc.start) / 1000);\n                tgs.push(tg('⏰ NHẮC LẠI: sự cố NGUY HIỂM đã kéo dài ' + sec +\n                            ' giây, chưa trở lại bình thường.\\nKhí: ' + gas + ' | Nhiệt độ: ' + temp + '°C'));\n                evs.push(ev('alert', 'NHẮC LẠI: sự cố NGUY HIỂM kéo dài ' + sec + ' giây, chưa xử lý xong'));\n            }\n            flow.set('incident', inc);\n        }\n    }\n}\n\n// Ngõ ra: 1 = Telegram, 2 = lệnh MQTT, 3 = Dashboard web, 4 = tín hiệu \"còn sống\" cho watchdog\nfor (const m of tgs)  node.send([m, null, null, null]);\nfor (const m of cmds) node.send([null, m, null, null]);\nfor (const m of evs)  node.send([null, null, m, null]);\n\nnode.status({ fill: ['green', 'yellow', 'red'][level], shape: 'dot',\n              text: NAMES[level] + ' | G=' + gas + ' T=' + temp });\n\nreturn [null, null,\n        { payload: { type: 'data', gas: gas, temp: temp, thr: thr, level: level } },\n        { payload: 'data' }];\n",
-    "outputs": 4,
-    "timeout": 0,
-    "noerr": 0,
-    "initialize": "",
-    "finalize": "",
-    "libs": [],
-    "x": 420,
-    "y": 300,
-    "wires": [
-      [
-        "tg_sender_v2"
-      ],
-      [
-        "mqtt_out_v2"
-      ],
-      [
-        "fn_feed_v2"
-      ],
-      [
-        "wd_trigger"
-      ]
-    ]
-  },
-  {
-    "id": "wd_trigger",
-    "type": "trigger",
-    "z": "tab_v2",
-    "name": "Watchdog 15s",
-    "op1": "",
-    "op2": "offline",
-    "op1type": "nul",
-    "op2type": "str",
-    "duration": "15",
-    "extend": true,
-    "overrideDelay": false,
-    "units": "s",
-    "reset": "",
-    "bytopic": "all",
-    "topic": "topic",
-    "outputs": 1,
-    "x": 700,
-    "y": 400,
-    "wires": [
-      [
-        "fn_offline_v2"
-      ]
-    ]
-  },
-  {
-    "id": "fn_offline_v2",
-    "type": "function",
-    "z": "tab_v2",
-    "name": "Bao mat ket noi",
-    "func": "// ===== Tình huống bất thường: mất dữ liệu từ thiết bị (watchdog 15 giây) =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nif (flow.get('deviceOffline') === true) return null;   // đã báo rồi, không báo lặp\nflow.set('deviceOffline', true);\nconst stamp = new Date().toLocaleString('vi-VN');\nnode.send([null, { payload: { type: 'log', kind: 'alert', text: 'MẤT KẾT NỐI THIẾT BỊ: không nhận dữ liệu quá 15 giây → gửi Telegram' } }]);\nreturn [\n    { payload: { chatId: CHAT_ID, type: 'message',\n        content: '⚠️ MẤT KẾT NỐI THIẾT BỊ\\nESP32 không gửi dữ liệu quá 15 giây (mất mạng hoặc lỗi cảm biến).\\nThời gian: ' + stamp +\n                 '\\nNếu thiết bị chỉ mất mạng, đèn/còi/quạt tại chỗ vẫn hoạt động theo ngưỡng trên ESP32.' } },\n    { payload: { type: 'online', online: false } }\n];\n",
-    "outputs": 2,
-    "timeout": 0,
-    "noerr": 0,
-    "initialize": "",
-    "finalize": "",
-    "libs": [],
-    "x": 930,
-    "y": 400,
-    "wires": [
-      [
-        "tg_sender_v2"
-      ],
-      [
-        "fn_feed_v2"
-      ]
-    ]
-  },
-  {
-    "id": "tg_sender_v2",
-    "type": "telegram sender",
-    "z": "tab_v2",
-    "name": "Telegram sender",
-    "bot": "",
-    "haserroroutput": false,
-    "outputs": 1,
-    "x": 1000,
-    "y": 200,
-    "wires": [
-      []
-    ]
-  },
-  {
-    "id": "tg_rx_v2",
-    "type": "telegram receiver",
-    "z": "tab_v2",
-    "name": "Nhan lenh Telegram",
-    "bot": "",
-    "saveDataDir": "",
-    "filterCommands": false,
-    "x": 170,
-    "y": 560,
-    "wires": [
-      [
-        "fn_tgcmd_v2"
-      ],
-      []
-    ]
-  },
-  {
-    "id": "fn_tgcmd_v2",
-    "type": "function",
-    "z": "tab_v2",
-    "name": "Dieu khien qua Telegram",
-    "func": "// ===== Điều khiển hai chiều qua Telegram =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nconst p = msg.payload || {};\nif (p.type !== 'message' || typeof p.content !== 'string') return null;\n\n// Chỉ người quản lý (đúng chat ID) mới được điều khiển\nif (Number(p.chatId) !== CHAT_ID) {\n    return [{ payload: { chatId: p.chatId, type: 'message', content: '⛔ Bạn không có quyền điều khiển hệ thống này.' } }, null];\n}\n\nconst text = p.content.trim().toLowerCase().replace(/_/g, ' ').replace(/@\\w+/, '').trim();\nconst NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\nconst reply = (t, command) => [{ payload: { chatId: CHAT_ID, type: 'message', content: t } }, command || null];\n\nif (text === '/status') {\n    const level = flow.get('level');\n    if (level === undefined) return reply('Chưa nhận được dữ liệu từ thiết bị.');\n    const relay = (level === 2 || flow.get('relayCmd') === 'ON') ? 'BẬT' : 'TẮT';\n    const online = flow.get('deviceOffline') === true ? 'MẤT KẾT NỐI' : 'Hoạt động';\n    return reply('📊 TRẠNG THÁI HỆ THỐNG\\nThiết bị: ' + online + '\\nMức: ' + NAMES[level] +\n                 '\\nKhí: ' + flow.get('gas') + '\\nNhiệt độ: ' + flow.get('temp') + '°C\\nQuạt hút: ' + relay +\n                 '\\nSố sự cố đã ghi nhận: ' + (flow.get('incidentCount') || 0));\n}\nif (text === '/quat on') {\n    return reply('🌀 Đã gửi lệnh BẬT quạt hút.', { topic: 'iot/labhoachat/cmd/relay', payload: 'ON' });\n}\nif (text === '/quat off') {\n    const danger = flow.get('level') === 2;\n    return reply(danger ? '⚠️ Đang ở mức NGUY HIỂM nên ESP32 vẫn giữ quạt BẬT để đảm bảo an toàn (lệnh tắt đã gửi, sẽ có hiệu lực khi hết nguy hiểm).'\n                        : '🌀 Đã gửi lệnh TẮT quạt hút.',\n                 { topic: 'iot/labhoachat/cmd/relay', payload: 'OFF' });\n}\nif (text === '/tatcoi') {\n    return reply('🔕 Đã gửi lệnh tắt còi tạm thời.', { topic: 'iot/labhoachat/cmd/silence', payload: '1' });\n}\nif (text === '/help' || text === '/start') {\n    return reply('Các lệnh:\\n/status — xem trạng thái\\n/quat_on — bật quạt\\n/quat_off — tắt quạt\\n/tatcoi — tắt còi tạm thời\\n/help — danh sách lệnh');\n}\nreturn reply('Lệnh không hợp lệ. Gõ /help để xem danh sách lệnh.');\n",
-    "outputs": 2,
-    "timeout": 0,
-    "noerr": 0,
-    "initialize": "",
-    "finalize": "",
-    "libs": [],
-    "x": 420,
-    "y": 560,
-    "wires": [
-      [
-        "tg_sender_v2"
-      ],
-      [
-        "mqtt_out_v2"
-      ]
-    ]
-  },
-  {
-    "id": "mqtt_out_v2",
-    "type": "mqtt out",
-    "z": "tab_v2",
-    "name": "Gui lenh xuong ESP32",
-    "topic": "",
-    "qos": "0",
-    "retain": "false",
-    "respTopic": "",
-    "contentType": "",
-    "userProps": "",
-    "correl": "",
-    "expiry": "",
-    "broker": "",
-    "x": 1010,
-    "y": 260,
-    "wires": []
-  },
-  {
-    "id": "http_in_v2",
-    "type": "http in",
-    "z": "tab_v2",
-    "name": "",
-    "url": "/dashboard",
-    "method": "get",
-    "upload": false,
-    "swaggerDoc": "",
-    "x": 170,
-    "y": 760,
-    "wires": [
-      [
-        "tpl_v2"
-      ]
-    ]
-  },
-  {
-    "id": "tpl_v2",
-    "type": "template",
-    "z": "tab_v2",
-    "name": "Trang Dashboard (HTML)",
-    "field": "payload",
-    "fieldType": "msg",
-    "format": "html",
-    "syntax": "plain",
-    "template": "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Cảnh báo an toàn hóa chất</title>\n<style>\n*{box-sizing:border-box;-webkit-box-sizing:border-box}\nhtml,body{margin:0;padding:0;width:100%}\nbody{background:#0b1220;background:-webkit-linear-gradient(top,#0b1220,#101c36);background:linear-gradient(180deg,#0b1220 0%,#101c36 100%);\n     color:#e6edf7;font-family:\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;min-height:100%}\n.wrap{width:100%;padding:12px 24px 20px 24px}\n.top{height:70px;overflow:hidden}\n.top h1{margin:0;font-size:24px;letter-spacing:.6px;float:left;line-height:30px;padding-top:8px;font-weight:700}\n.top .sub{color:#8ea0bf;font-size:13px;font-weight:400;letter-spacing:0;margin-top:2px}\n.chips{float:right;line-height:70px}\n.chip{display:inline-block;padding:7px 14px;border-radius:20px;font-size:13px;margin-left:8px;background:#16223c;border:1px solid #243357;line-height:16px}\n.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:#64748b}\n.chip.on .dot{background:#22c55e}\n.chip.bad .dot{background:#ef4444}\n.banner{margin:4px 0 8px 0;padding:16px 26px;border-radius:16px;font-size:30px;font-weight:800;letter-spacing:.5px}\n.banner small{display:block;font-size:14px;font-weight:400;opacity:.92;margin-top:4px;letter-spacing:0}\n.lv0{background:#14532d;background:-webkit-linear-gradient(left,#14532d,#166534);background:linear-gradient(90deg,#14532d,#15803d);border:1px solid #22c55e}\n.lv1{background:#78350f;background:-webkit-linear-gradient(left,#78350f,#92400e);background:linear-gradient(90deg,#78350f,#b45309);border:1px solid #f59e0b}\n.lv2{background:#7f1d1d;background:-webkit-linear-gradient(left,#7f1d1d,#991b1b);background:linear-gradient(90deg,#7f1d1d,#b91c1c);border:1px solid #ef4444;\n     -webkit-animation:pulse 1.2s infinite;animation:pulse 1.2s infinite}\n.lvx{background:#3b2a16;background:-webkit-linear-gradient(left,#3b2a16,#4a3216);background:linear-gradient(90deg,#3b2a16,#5a3b12);border:1px solid #fb923c}\n@-webkit-keyframes pulse{0%{-webkit-box-shadow:0 0 0 0 rgba(239,68,68,.55)}70%{-webkit-box-shadow:0 0 0 16px rgba(239,68,68,0)}100%{-webkit-box-shadow:0 0 0 0 rgba(239,68,68,0)}}\n@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(239,68,68,.55)}70%{box-shadow:0 0 0 16px rgba(239,68,68,0)}100%{box-shadow:0 0 0 0 rgba(239,68,68,0)}}\n.row{margin:0 -8px}\n.row:after{content:\"\";display:table;clear:both}\n.col{float:left;padding:8px}\n.c25{width:25%}.c50{width:50%}.c100{width:100%}\n.card{background:#111a2e;border:1px solid #1f2b45;border-radius:14px;padding:14px 18px 16px 18px;height:100%}\n.card h3{overflow:hidden;margin:0 0 6px 0;font-size:12px;letter-spacing:1.4px;color:#8ea0bf;text-transform:uppercase;font-weight:600}\n.h260{height:262px}\n.gauge{display:block;width:100%;max-width:330px;margin:0 auto}\n.gsub{text-align:center;font-size:12px;color:#8ea0bf;margin-top:2px}\n.fanbox{text-align:center}\n.fan{display:block;width:120px;height:120px;margin:6px auto 4px auto}\n.fan .blades{fill:#475569}\n.fan.on .blades{fill:#38bdf8;-webkit-animation:spin .9s linear infinite;animation:spin .9s linear infinite;-webkit-transform-origin:50px 50px;transform-origin:50px 50px}\n@-webkit-keyframes spin{from{-webkit-transform:rotate(0deg)}to{-webkit-transform:rotate(360deg)}}\n@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}\n.fantext{font-size:22px;font-weight:800;letter-spacing:.8px;color:#64748b}\n.fan.on + .fantext{color:#38bdf8}\n.btn{display:block;width:100%;padding:11px 10px;margin:0 0 9px 0;border:0;border-radius:10px;font-size:15px;font-weight:700;color:#fff;cursor:pointer;letter-spacing:.3px}\n.btn:active{opacity:.8}\n.b-on{background:#16a34a}.b-off{background:#475569}.b-mute{background:#d97706}\n.meta{font-size:12.5px;color:#8ea0bf;line-height:20px;margin-top:2px}\n.meta b{color:#e6edf7}\n.chart{width:100%;height:210px}\n.filters{float:right;text-transform:none;letter-spacing:0}\n.fbtn{display:inline-block;margin-left:6px;padding:4px 12px;border-radius:14px;font-size:12px;border:1px solid #243357;background:#16223c;color:#8ea0bf;cursor:pointer}\n.fbtn.act{background:#1d4ed8;border-color:#3b82f6;color:#fff}\n#log{height:215px;overflow-y:auto;background:#0a1020;border:1px solid #1a2542;border-radius:10px;padding:8px 12px;font-family:Consolas,\"Courier New\",monospace;font-size:13px;line-height:21px}\n.ln{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.ln .t{color:#64748b;margin-right:10px}\n.ln .tag{display:inline-block;min-width:62px;text-align:center;font-size:11px;font-weight:700;border-radius:4px;padding:0 6px;margin-right:10px;line-height:17px}\n.k-data .tag{background:#1e293b;color:#94a3b8}.k-data .m{color:#94a3b8}\n.k-status .tag{background:#164e63;color:#67e8f9}.k-status .m{color:#67e8f9}\n.k-cmd .tag{background:#4c1d95;color:#c4b5fd}.k-cmd .m{color:#c4b5fd}\n.k-info .tag{background:#1e293b;color:#cbd5e1}.k-info .m{color:#cbd5e1}\n.k-ok .tag{background:#14532d;color:#86efac}.k-ok .m{color:#86efac}\n.k-warn .tag{background:#78350f;color:#fcd34d}.k-warn .m{color:#fcd34d}\n.k-alert .tag{background:#7f1d1d;color:#fca5a5}.k-alert .m{color:#fca5a5;font-weight:600}\n.foot{text-align:center;color:#51627f;font-size:12px;margin-top:10px}\n#toast{position:fixed;right:24px;bottom:24px;background:#1e293b;border:1px solid #334155;color:#e2e8f0;padding:10px 18px;border-radius:10px;font-size:14px;display:none}\n@media (max-width:1100px){.c25{width:50%}.c50{width:100%}.banner{font-size:24px}}\n@media (max-width:640px){.c25{width:100%}.top{height:auto}.chips{float:none;line-height:40px}.top h1{float:none;font-size:18px}}\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n\n  <div class=\"top\">\n    <h1>HỆ THỐNG CẢNH BÁO AN TOÀN HÓA CHẤT\n      <div class=\"sub\">Giám sát khí độc &amp; nhiệt độ theo thời gian thực &bull; ESP32 (Wokwi) &rarr; MQTT &rarr; Node-RED</div></h1>\n    <div class=\"chips\">\n      <span class=\"chip bad\" id=\"chipLink\"><span class=\"dot\"></span><span id=\"linkText\">Dashboard: đang kết nối</span></span>\n      <span class=\"chip bad\" id=\"chipDev\"><span class=\"dot\"></span><span id=\"devText\">Thiết bị: chờ dữ liệu</span></span>\n      <span class=\"chip\" id=\"clock\">--:--:--</span>\n    </div>\n  </div>\n\n  <div id=\"banner\" class=\"banner lvx\"><span id=\"bannerText\">ĐANG CHỜ DỮ LIỆU...</span><small id=\"bannerSub\">Chưa nhận được dữ liệu từ thiết bị</small></div>\n\n  <div class=\"row\">\n    <div class=\"col c25\"><div class=\"card h260\">\n      <h3>Nồng độ khí (ADC)</h3>\n      <svg class=\"gauge\" viewBox=\"0 0 200 124\">\n        <path d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#1e2a47\" stroke-width=\"16\" stroke-linecap=\"round\"/>\n        <path id=\"gGasArc\" d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#22c55e\" stroke-width=\"16\" stroke-linecap=\"round\" stroke-dasharray=\"0 251.33\"/>\n        <text id=\"gGasVal\" x=\"100\" y=\"90\" text-anchor=\"middle\" font-size=\"36\" font-weight=\"700\" fill=\"#e6edf7\">--</text>\n        <text x=\"20\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">0</text>\n        <text x=\"180\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">4095</text>\n      </svg>\n      <div class=\"gsub\" id=\"gasSub\">Ngưỡng: --</div>\n    </div></div>\n\n    <div class=\"col c25\"><div class=\"card h260\">\n      <h3>Nhiệt độ</h3>\n      <svg class=\"gauge\" viewBox=\"0 0 200 124\">\n        <path d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#1e2a47\" stroke-width=\"16\" stroke-linecap=\"round\"/>\n        <path id=\"gTempArc\" d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#22c55e\" stroke-width=\"16\" stroke-linecap=\"round\" stroke-dasharray=\"0 251.33\"/>\n        <text id=\"gTempVal\" x=\"100\" y=\"90\" text-anchor=\"middle\" font-size=\"36\" font-weight=\"700\" fill=\"#e6edf7\">--</text>\n        <text x=\"20\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">0°C</text>\n        <text x=\"180\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">60°C</text>\n      </svg>\n      <div class=\"gsub\">Chú ý &ge; 30°C &bull; Nguy hiểm &gt; 35°C</div>\n    </div></div>\n\n    <div class=\"col c25\"><div class=\"card h260 fanbox\">\n      <h3 style=\"text-align:left\">Quạt hút (Relay)</h3>\n      <svg id=\"fan\" class=\"fan\" viewBox=\"0 0 100 100\">\n        <g class=\"blades\">\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\"/>\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\" transform=\"rotate(90 50 50)\"/>\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\" transform=\"rotate(180 50 50)\"/>\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\" transform=\"rotate(270 50 50)\"/>\n        </g>\n        <circle cx=\"50\" cy=\"50\" r=\"9\" fill=\"#0b1220\" stroke=\"#94a3b8\" stroke-width=\"2\"/>\n      </svg>\n      <div class=\"fantext\" id=\"fanText\">--</div>\n    </div></div>\n\n    <div class=\"col c25\"><div class=\"card h260\">\n      <h3>Điều khiển từ xa</h3>\n      <button class=\"btn b-on\" id=\"btnOn\">Bật quạt</button>\n      <button class=\"btn b-off\" id=\"btnOff\">Tắt quạt</button>\n      <button class=\"btn b-mute\" id=\"btnMute\">Tắt còi tạm thời</button>\n      <div class=\"meta\">Sự cố đã ghi nhận: <b id=\"incCount\">0</b> &nbsp;&bull;&nbsp; Cập nhật: <b id=\"lastAge\">--</b></div>\n    </div></div>\n  </div>\n\n  <div class=\"row\">\n    <div class=\"col c50\"><div class=\"card\"><h3>Diễn biến nồng độ khí</h3><div id=\"chartGas\" class=\"chart\"></div></div></div>\n    <div class=\"col c50\"><div class=\"card\"><h3>Diễn biến nhiệt độ</h3><div id=\"chartTemp\" class=\"chart\"></div></div></div>\n  </div>\n\n  <div class=\"row\">\n    <div class=\"col c100\"><div class=\"card\">\n      <h3>Nhật ký hệ thống\n        <span class=\"filters\"><span class=\"fbtn act\" id=\"fAll\">Tất cả</span><span class=\"fbtn\" id=\"fEvt\">Chỉ sự kiện</span></span>\n      </h3>\n      <div id=\"log\"></div>\n    </div></div>\n  </div>\n\n  <div class=\"foot\">Đồ án IoT &bull; Dương Huỳnh Gia Bảo &ndash; Phạm Hoàng Nguyên &bull; GVHD: ThS. Võ Hoàng Hải</div>\n</div>\n<div id=\"toast\"></div>\n\n<script>\n(function () {\n  var $ = function (id) { return document.getElementById(id); };\n  var NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\n  var ICONS = ['\\u2705', '\\u26A0\\uFE0F', '\\uD83D\\uDEA8'];\n  var SUBS = ['Mọi chỉ số nằm trong ngưỡng an toàn',\n              'Chỉ số đang tăng cao — quạt thông gió đã được bật sớm',\n              'Vượt ngưỡng nguy hiểm — còi, đèn cảnh báo và quạt hút đang hoạt động'];\n  var COL = ['#22c55e', '#f59e0b', '#ef4444'];\n  var TAG = { data: 'DỮ LIỆU', status: 'TRẠNG THÁI', cmd: 'LỆNH', info: 'INFO', ok: 'BÌNH THƯỜNG', warn: 'CHÚ Ý', alert: 'CẢNH BÁO' };\n  var MAXH = 300, MAXL = 500, STALE_MS = 15000;\n  var S = { ws: null, last: null, lastRecv: 0, devOnline: true, hist: [], logs: [], filter: 'all' };\n\n  function pad(n) { return n < 10 ? '0' + n : '' + n; }\n  function hms(ts) { var d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }\n  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }\n  function cls(id, c) { $(id).setAttribute('class', c); }\n\n  /* ---------- kết nối ---------- */\n  function setLink(ok) {\n    cls('chipLink', 'chip ' + (ok ? 'on' : 'bad'));\n    $('linkText').textContent = ok ? 'Dashboard: LIVE' : 'Dashboard: mất kết nối, đang thử lại...';\n  }\n  function connect() {\n    var proto = (location.protocol === 'https:') ? 'wss://' : 'ws://';\n    var ws = new WebSocket(proto + location.host + '/ws/canhbao');\n    S.ws = ws;\n    ws.onopen = function () { setLink(true); ws.send(JSON.stringify({ cmd: 'hello' })); };\n    ws.onmessage = function (e) { var m; try { m = JSON.parse(e.data); } catch (x) { return; } handle(m); };\n    ws.onclose = function () { setLink(false); setTimeout(connect, 2000); };\n    ws.onerror = function () { try { ws.close(); } catch (x) {} };\n  }\n  function send(obj, label) {\n    if (S.ws && S.ws.readyState === 1) { S.ws.send(JSON.stringify(obj)); toast('Đã gửi lệnh: ' + label); }\n    else { toast('Chưa kết nối tới Node-RED'); }\n  }\n  function toast(t) {\n    var el = $('toast'); el.textContent = t; el.style.display = 'block';\n    clearTimeout(toast.h); toast.h = setTimeout(function () { el.style.display = 'none'; }, 2200);\n  }\n\n  /* ---------- xử lý bản tin ---------- */\n  function handle(m) {\n    if (m.t === 'snap') {\n      S.hist = m.hist || []; S.logs = m.logs || [];\n      if (m.last) { S.devOnline = (m.last.online !== false); S.lastRecv = Date.now() - Math.max(0, (m.now || Date.now()) - m.last.ts); applyData(m.last); }\n      rebuildLog(); renderCharts();\n    } else if (m.t === 'data') {\n      S.hist.push({ ts: m.ts, gas: m.gas, temp: m.temp });\n      while (S.hist.length > MAXH) S.hist.shift();\n      S.devOnline = true; S.lastRecv = Date.now();\n      applyData(m); renderCharts();\n    } else if (m.t === 'log') {\n      S.logs.push(m); while (S.logs.length > MAXL) S.logs.shift();\n      appendLog(m);\n    } else if (m.t === 'online') {\n      S.devOnline = m.online; refreshBanner();\n    }\n  }\n\n  /* ---------- đồng hồ đo ---------- */\n  function setGauge(p, val, max, warn, danger, txt) {\n    var L = 251.33, f = Math.max(0, Math.min(1, val / max));\n    var c = val > danger ? COL[2] : (val >= warn ? COL[1] : COL[0]);\n    $(p + 'Arc').setAttribute('stroke-dasharray', (f * L).toFixed(1) + ' ' + L);\n    $(p + 'Arc').setAttribute('stroke', c);\n    $(p + 'Val').textContent = txt;\n    $(p + 'Val').setAttribute('fill', c);\n  }\n  function applyData(d) {\n    S.last = d;\n    var thr = d.thr || 2000;\n    setGauge('gGas', d.gas, 4095, thr * 0.75, thr, String(Math.round(d.gas)));\n    setGauge('gTemp', d.temp, 60, 30, 35, Number(d.temp).toFixed(1) + '\\u00B0');\n    $('gasSub').innerHTML = 'Chú ý &ge; ' + Math.round(thr * 0.75) + ' &bull; Nguy hiểm &gt; ' + thr;\n    cls('fan', 'fan' + (d.relay ? ' on' : ''));\n    $('fanText').textContent = d.relay ? 'ĐANG CHẠY' : 'ĐÃ TẮT';\n    $('incCount').textContent = d.incidents || 0;\n    refreshBanner();\n  }\n  function isOffline() { return !S.devOnline || !S.last || (Date.now() - S.lastRecv) > STALE_MS; }\n  function refreshBanner() {\n    var b = $('banner');\n    if (!S.last) {\n      b.setAttribute('class', 'banner lvx');\n      $('bannerText').textContent = 'ĐANG CHỜ DỮ LIỆU...';\n      $('bannerSub').textContent = 'Chưa nhận được dữ liệu từ thiết bị';\n      cls('chipDev', 'chip bad'); $('devText').textContent = 'Thiết bị: chờ dữ liệu';\n      return;\n    }\n    if (isOffline()) {\n      b.setAttribute('class', 'banner lvx');\n      $('bannerText').textContent = '\\uD83D\\uDFE0 MẤT KẾT NỐI THIẾT BỊ';\n      $('bannerSub').textContent = 'ESP32 không gửi dữ liệu quá 15 giây — số liệu hiển thị là lần đo cuối lúc ' + hms(S.last.ts);\n      cls('chipDev', 'chip bad'); $('devText').textContent = 'Thiết bị: MẤT KẾT NỐI';\n      return;\n    }\n    var lv = S.last.level || 0;\n    b.setAttribute('class', 'banner lv' + lv);\n    $('bannerText').textContent = ICONS[lv] + ' ' + NAMES[lv];\n    $('bannerSub').textContent = SUBS[lv];\n    cls('chipDev', 'chip on'); $('devText').textContent = 'Thiết bị: ONLINE';\n  }\n\n  /* ---------- biểu đồ ---------- */\n  function drawChart(id, key, color, ymax, thr, thrLabel, gid) {\n    var el = $(id), w = Math.max(320, el.clientWidth || 600), h = 210;\n    var L = 46, R = 14, T = 12, B = 24, iw = w - L - R, ih = h - T - B, i, y;\n    var data = S.hist, n = data.length;\n    var s = '<svg width=\"' + w + '\" height=\"' + h + '\" viewBox=\"0 0 ' + w + ' ' + h + '\">';\n    s += '<defs><linearGradient id=\"' + gid + '\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"' + color + '\" stop-opacity=\"0.35\"/><stop offset=\"100%\" stop-color=\"' + color + '\" stop-opacity=\"0\"/></linearGradient></defs>';\n    for (i = 0; i <= 4; i++) {\n      y = T + ih * i / 4;\n      s += '<line x1=\"' + L + '\" y1=\"' + y + '\" x2=\"' + (w - R) + '\" y2=\"' + y + '\" stroke=\"#1d2a47\" stroke-width=\"1\"/>';\n      s += '<text x=\"' + (L - 7) + '\" y=\"' + (y + 4) + '\" text-anchor=\"end\" font-size=\"11\" fill=\"#7d8fb0\">' + Math.round(ymax * (1 - i / 4)) + '</text>';\n    }\n    if (n > 1) {\n      var t0 = data[0].ts, t1 = data[n - 1].ts, span = Math.max(1, t1 - t0), pts = [], x, v;\n      for (i = 0; i < n; i++) {\n        x = L + iw * (data[i].ts - t0) / span;\n        v = Math.max(0, Math.min(ymax, data[i][key]));\n        pts.push(x.toFixed(1) + ',' + (T + ih * (1 - v / ymax)).toFixed(1));\n      }\n      s += '<path d=\"M' + L + ',' + (T + ih) + ' L' + pts.join(' L') + ' L' + (L + iw) + ',' + (T + ih) + ' Z\" fill=\"url(#' + gid + ')\"/>';\n      s += '<polyline points=\"' + pts.join(' ') + '\" fill=\"none\" stroke=\"' + color + '\" stroke-width=\"2.2\" stroke-linejoin=\"round\"/>';\n      var lp = pts[pts.length - 1].split(',');\n      s += '<circle cx=\"' + lp[0] + '\" cy=\"' + lp[1] + '\" r=\"4\" fill=\"' + color + '\"/>';\n      s += '<text x=\"' + L + '\" y=\"' + (h - 6) + '\" font-size=\"11\" fill=\"#7d8fb0\">' + hms(t0) + '</text>';\n      s += '<text x=\"' + (w - R) + '\" y=\"' + (h - 6) + '\" text-anchor=\"end\" font-size=\"11\" fill=\"#7d8fb0\">' + hms(t1) + '</text>';\n    } else {\n      s += '<text x=\"' + (w / 2) + '\" y=\"' + (h / 2) + '\" text-anchor=\"middle\" font-size=\"14\" fill=\"#64748b\">Chưa đủ dữ liệu</text>';\n    }\n    if (thr) {\n      y = T + ih * (1 - Math.min(thr, ymax) / ymax);\n      s += '<line x1=\"' + L + '\" y1=\"' + y + '\" x2=\"' + (w - R) + '\" y2=\"' + y + '\" stroke=\"#ef4444\" stroke-width=\"1.4\" stroke-dasharray=\"6 4\"/>';\n      s += '<text x=\"' + (w - R - 4) + '\" y=\"' + (y - 5) + '\" text-anchor=\"end\" font-size=\"11\" fill=\"#f87171\">' + thrLabel + '</text>';\n    }\n    el.innerHTML = s + '</svg>';\n  }\n  function renderCharts() {\n    var thr = (S.last && S.last.thr) ? S.last.thr : 2000;\n    drawChart('chartGas', 'gas', '#38bdf8', 4095, thr, 'Ngưỡng nguy hiểm ' + thr, 'gG');\n    drawChart('chartTemp', 'temp', '#fb923c', 60, 35, 'Ngưỡng nguy hiểm 35\\u00B0C', 'gT');\n  }\n\n  /* ---------- nhật ký ---------- */\n  function visible(r) { return S.filter === 'all' || r.kind !== 'data'; }\n  function lineHtml(r) {\n    return '<div class=\"ln k-' + r.kind + '\"><span class=\"t\">' + hms(r.ts) + '</span><span class=\"tag\">' + (TAG[r.kind] || 'INFO') + '</span><span class=\"m\">' + esc(r.text) + '</span></div>';\n  }\n  function rebuildLog() {\n    var el = $('log'), html = '', i;\n    for (i = 0; i < S.logs.length; i++) if (visible(S.logs[i])) html += lineHtml(S.logs[i]);\n    el.innerHTML = html; el.scrollTop = el.scrollHeight;\n  }\n  function appendLog(r) {\n    if (!visible(r)) return;\n    var el = $('log'), atBottom = (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 40);\n    el.insertAdjacentHTML('beforeend', lineHtml(r));\n    while (el.childNodes.length > MAXL) el.removeChild(el.firstChild);\n    if (atBottom) el.scrollTop = el.scrollHeight;\n  }\n  function setFilter(f) {\n    S.filter = f; cls('fAll', 'fbtn' + (f === 'all' ? ' act' : '')); cls('fEvt', 'fbtn' + (f === 'evt' ? ' act' : ''));\n    rebuildLog();\n  }\n\n  /* ---------- sự kiện giao diện ---------- */\n  $('btnOn').onclick = function () { send({ cmd: 'relay', v: 'ON' }, 'BẬT quạt'); };\n  $('btnOff').onclick = function () { send({ cmd: 'relay', v: 'OFF' }, 'TẮT quạt'); };\n  $('btnMute').onclick = function () { send({ cmd: 'silence' }, 'tắt còi'); };\n  $('fAll').onclick = function () { setFilter('all'); };\n  $('fEvt').onclick = function () { setFilter('evt'); };\n  window.onresize = function () { renderCharts(); };\n\n  setInterval(function () {\n    var d = new Date(); $('clock').textContent = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '  ' + pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear();\n    if (S.last) {\n      var age = Math.round((Date.now() - S.lastRecv) / 1000);\n      $('lastAge').textContent = age <= 1 ? 'vừa xong' : age + ' giây trước';\n      refreshBanner();\n    }\n  }, 1000);\n\n  setLink(false);\n  renderCharts();\n  connect();\n})();\n</script>\n</body>\n</html>\n",
-    "output": "str",
-    "x": 420,
-    "y": 760,
-    "wires": [
-      [
-        "http_resp_v2"
-      ]
-    ]
-  },
-  {
-    "id": "http_resp_v2",
-    "type": "http response",
-    "z": "tab_v2",
-    "name": "",
-    "statusCode": "200",
-    "headers": {
-      "Content-Type": "text/html; charset=utf-8"
+    {
+        "id": "tab_v2",
+        "type": "tab",
+        "label": "Canh Bao Hoa Chat",
+        "disabled": false,
+        "info": " -  1. Tầng 3 Middleware: state machine 3 mức, watchdog, nhắc lại, điều khiển Telegram. Dashboard web toàn màn hình tại /dashboard.",
+        "env": [
+            {
+                "name": "CHAT_ID",
+                "value": "8948430630",
+                "type": "str"
+            }
+        ]
     },
-    "x": 680,
-    "y": 760,
-    "wires": []
-  },
-  {
-    "id": "ws_cfg_v2",
-    "type": "websocket-listener",
-    "path": "/ws/canhbao",
-    "wholemsg": "false"
-  },
-  {
-    "id": "ws_in_v2",
-    "type": "websocket in",
-    "z": "tab_v2",
-    "name": "Trang Dashboard gui len",
-    "server": "ws_cfg_v2",
-    "client": "",
-    "x": 170,
-    "y": 860,
-    "wires": [
-      [
-        "fn_wsin_v2"
-      ]
-    ]
-  },
-  {
-    "id": "fn_wsin_v2",
-    "type": "function",
-    "z": "tab_v2",
-    "name": "Dashboard: nhan yeu cau/lenh",
-    "func": "// ===== Dashboard web: nhận yêu cầu / lệnh từ trang =====\n// Ngõ ra 1: trả dữ liệu cho đúng trang vừa mở (giữ _session) | Ngõ ra 2: lệnh MQTT xuống ESP32\nlet p = msg.payload;\nif (typeof p === 'string') { try { p = JSON.parse(p); } catch (e) { return null; } }\nif (!p || typeof p !== 'object') return null;\n\nif (p.cmd === 'hello') {\n    const last = flow.get('last') || null;\n    return [{ _session: msg._session,\n              payload: { t: 'snap', now: Date.now(), last: last,\n                         hist: flow.get('hist') || [], logs: flow.get('logs') || [] } }, null];\n}\nif (p.cmd === 'relay' && (p.v === 'ON' || p.v === 'OFF')) {\n    return [null, { topic: 'iot/labhoachat/cmd/relay', payload: p.v }];\n}\nif (p.cmd === 'silence') {\n    return [null, { topic: 'iot/labhoachat/cmd/silence', payload: '1' }];\n}\nreturn null;\n",
-    "outputs": 2,
-    "timeout": 0,
-    "noerr": 0,
-    "initialize": "",
-    "finalize": "",
-    "libs": [],
-    "x": 420,
-    "y": 860,
-    "wires": [
-      [
-        "ws_out_v2"
-      ],
-      [
-        "mqtt_out_v2"
-      ]
-    ]
-  },
-  {
-    "id": "fn_feed_v2",
-    "type": "function",
-    "z": "tab_v2",
-    "name": "Dashboard: cap du lieu",
-    "func": "// ===== Dashboard web: cấp dữ liệu (gom lịch sử + phát tới trang) =====\nconst MAXH = 300, MAXL = 500;\nconst p = msg.payload || {};\n\nif (p.type === 'data') {\n    const ts = Date.now();\n    const hist = flow.get('hist') || [];\n    hist.push({ ts: ts, gas: p.gas, temp: p.temp });\n    while (hist.length > MAXH) hist.shift();\n    flow.set('hist', hist);\n    const out = { t: 'data', ts: ts, gas: p.gas, temp: p.temp, thr: p.thr, level: p.level,\n                  online: true, relay: (p.level === 2 || flow.get('relayCmd') === 'ON'),\n                  incidents: flow.get('incidentCount') || 0 };\n    flow.set('last', out);\n    return { payload: out };\n}\nif (p.type === 'log') {\n    const rec = { t: 'log', ts: Date.now(), kind: p.kind || 'info', text: String(p.text) };\n    const logs = flow.get('logs') || [];\n    logs.push(rec);\n    while (logs.length > MAXL) logs.shift();\n    flow.set('logs', logs);\n    return { payload: rec };\n}\nif (p.type === 'online') {\n    const last = flow.get('last');\n    if (last) { last.online = p.online; flow.set('last', last); }\n    return { payload: { t: 'online', online: p.online } };\n}\nreturn null;\n",
-    "outputs": 1,
-    "timeout": 0,
-    "noerr": 0,
-    "initialize": "",
-    "finalize": "",
-    "libs": [],
-    "x": 700,
-    "y": 300,
-    "wires": [
-      [
-        "ws_out_v2"
-      ]
-    ]
-  },
-  {
-    "id": "ws_out_v2",
-    "type": "websocket out",
-    "z": "tab_v2",
-    "name": "Phat toi Dashboard",
-    "server": "ws_cfg_v2",
-    "client": "",
-    "x": 990,
-    "y": 860,
-    "wires": []
-  }
+    {
+        "id": "mqtt_in_v2",
+        "type": "mqtt in",
+        "z": "tab_v2",
+        "name": "Nhận iot/labhoachat/#",
+        "topic": "iot/labhoachat/#",
+        "qos": "0",
+        "datatype": "auto-detect",
+        "broker": "a44ac1cfcad1a249",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 170,
+        "y": 200,
+        "wires": [
+            [
+                "fn_log_v2",
+                "fn_state_v2"
+            ]
+        ]
+    },
+    {
+        "id": "fn_log_v2",
+        "type": "function",
+        "z": "tab_v2",
+        "name": "Dinh dang log",
+        "func": "// ===== Định dạng log + ghi nhận lệnh relay gần nhất =====\n// Ngõ ra 1: dòng log ghi file | Ngõ ra 2: dòng log hiển thị trên Dashboard web\nconst now = new Date().toLocaleString('vi-VN');\nlet v = msg.payload;\nlet line, kind = 'info', text;\n\nif (msg.topic === 'iot/labhoachat/data' && v !== null && typeof v === 'object') {\n    line = 'temp=' + v.temp + 'C gas=' + v.gas + ' alarm=' + v.alarm;\n    text = line; kind = 'data';\n} else {\n    if (v !== null && typeof v === 'object') v = JSON.stringify(v);\n    line = msg.topic + ': ' + v;\n    text = msg.topic.replace('iot/labhoachat/', '') + ': ' + v;\n    kind = (msg.topic.indexOf('/cmd/') >= 0) ? 'cmd' : (msg.topic.indexOf('/status') >= 0 ? 'status' : 'info');\n}\n\n// Ghi nhớ lệnh relay gần nhất (kể cả lệnh từ Dashboard / Telegram / rule) để Dashboard và lệnh /status báo đúng\nif (msg.topic === 'iot/labhoachat/cmd/relay') {\n    const s = String(v).trim().toUpperCase();\n    flow.set('relayCmd', (s === '1' || s === 'ON') ? 'ON' : 'OFF');\n}\n\nreturn [{ payload: '[' + now + '] ' + line + '\\n' },\n        { payload: { type: 'log', kind: kind, text: text } }];\n",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 400,
+        "y": 100,
+        "wires": [
+            [
+                "file_log_v2"
+            ],
+            [
+                "fn_feed_v2"
+            ]
+        ]
+    },
+    {
+        "id": "file_log_v2",
+        "type": "file",
+        "z": "tab_v2",
+        "name": "Ghi log su kien",
+        "filename": "C:\\nodered-logs\\canhbaohoachat.log",
+        "filenameType": "str",
+        "appendNewline": false,
+        "createDir": true,
+        "overwriteFile": "false",
+        "encoding": "none",
+        "x": 650,
+        "y": 60,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "fn_state_v2",
+        "type": "function",
+        "z": "tab_v2",
+        "name": "Xu ly trang thai (state machine)",
+        "func": "// ===== Xử lý trạng thái (state machine 3 mức) — Tầng 3 Middleware =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nconst TEMP_WARN = 30, TEMP_OK = 29;      // nhiệt độ: vào mức CHÚ Ý / chỉ về BÌNH THƯỜNG khi xuống dưới mức này (vùng trễ)\nconst REMIND_MS = 60000;                 // nhắc lại mỗi 60 giây khi NGUY HIỂM kéo dài\nconst NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\n\nif (msg.topic !== 'iot/labhoachat/data') return null;\n\nlet d = msg.payload;\nif (typeof d === 'string') {\n    try { d = JSON.parse(d); } catch (e) { node.warn('JSON không hợp lệ: ' + d); return null; }\n}\nconst gas = Number(d.gas), temp = Number(d.temp), esp = Number(d.alarm) === 1;\nif (isNaN(gas) || isNaN(temp)) return null;\n\n// Ngưỡng NGUY HIỂM do ESP32 gửi kèm (thr). Middleware tự suy ra ngưỡng CHÚ Ý = 75% và ngưỡng về bình thường = 70%\n// -> khi hiệu chỉnh cảm biến chỉ cần đổi 1 hằng số trong firmware, không phải sửa lại Node-RED.\nconst thr = Number(d.thr) > 0 ? Number(d.thr) : 2000;\nconst GAS_WARN = thr * 0.75, GAS_OK = thr * 0.70;\n\nconst now = Date.now();\nconst stamp = new Date(now).toLocaleString('vi-VN');\nconst tg  = (text) => ({ payload: { chatId: CHAT_ID, type: 'message', content: text } });\nconst cmd = (v) => ({ topic: 'iot/labhoachat/cmd/relay', payload: v });\nconst ev  = (kind, text) => ({ payload: { type: 'log', kind: kind, text: text } });\n\n// 1) Xác định mức hiện tại (có vùng trễ để không nhảy qua lại)\nlet cur = flow.get('level');\nif (cur === undefined) cur = 0;\nlet level;\nif (esp) level = 2;                                                    // ESP32 đã vượt ngưỡng nguy hiểm\nelse if (gas >= GAS_WARN || temp >= TEMP_WARN) level = 1;\nelse if (cur >= 1 && (gas >= GAS_OK || temp >= TEMP_OK)) level = 1;   // vùng trễ\nelse level = 0;\nflow.set('gas', gas);\nflow.set('temp', temp);\nflow.set('level', level);\n\nconst tgs = [], cmds = [], evs = [];\n\n// Bản tin retained (broker lưu lại) chỉ dùng để hiển thị, không kích hoạt hành động\nif (msg.retain !== true) {\n\n    // 2) Thiết bị hoạt động trở lại sau khi mất kết nối\n    if (flow.get('deviceOffline') === true) {\n        flow.set('deviceOffline', false);\n        tgs.push(tg('✅ ESP32 đã kết nối lại, dữ liệu hoạt động trở lại (' + stamp + ').'));\n        evs.push(ev('ok', 'Thiết bị đã kết nối lại, dữ liệu hoạt động trở lại'));\n    }\n\n    // 3) Chuyển mức -> thông báo + điều khiển\n    let last = flow.get('announced');\n    if (last === undefined) last = 0;\n    if (level !== last) {\n        flow.set('announced', level);\n        let summary = '', summaryShort = '';\n        if (last === 2) {\n            const inc = flow.get('incident');\n            if (inc) {\n                const sec = Math.round((now - inc.start) / 1000);\n                const pg = Math.max(inc.peakGas, gas), pt = Math.max(inc.peakTemp, temp);\n                summary = '\\n📋 Tóm tắt sự cố: kéo dài ' + sec + ' giây, khí cao nhất ' + pg + ', nhiệt độ cao nhất ' + pt + '°C';\n                summaryShort = ' — sự cố kéo dài ' + sec + ' giây, khí cao nhất ' + pg + ', nhiệt độ cao nhất ' + pt + '°C';\n                flow.set('incident', null);\n                flow.set('incidentCount', (flow.get('incidentCount') || 0) + 1);\n            }\n        }\n        const info = '\\nKhí: ' + gas + ' | Nhiệt độ: ' + temp + '°C\\nThời gian: ' + stamp;\n        const infoShort = ' (khí ' + gas + ', nhiệt độ ' + temp + '°C)';\n\n        if (level === 2) {\n            flow.set('incident', { start: now, peakGas: gas, peakTemp: temp, lastRemind: now });\n            tgs.push(tg('🚨 NGUY HIỂM — CẢNH BÁO HÓA CHẤT!' + info + '\\nNode-RED đã gửi lệnh bật quạt hút.'));\n            cmds.push(cmd('ON'));\n            evs.push(ev('alert', 'NGUY HIỂM' + infoShort + ' → gửi Telegram + lệnh bật quạt'));\n        } else if (level === 1) {\n            if (last === 0) {\n                tgs.push(tg('⚠️ CHÚ Ý: chỉ số đang tăng cao, chưa vượt ngưỡng nguy hiểm.' + info + '\\nNode-RED đã bật quạt thông gió sớm.'));\n                cmds.push(cmd('ON'));\n                evs.push(ev('warn', 'CHÚ Ý' + infoShort + ' → gửi Telegram + bật quạt sớm'));\n            } else {\n                tgs.push(tg('⬇️ Đã giảm từ NGUY HIỂM xuống CHÚ Ý, quạt vẫn tiếp tục chạy.' + info + summary));\n                evs.push(ev('warn', 'Giảm từ NGUY HIỂM xuống CHÚ Ý' + infoShort + summaryShort));\n            }\n        } else {\n            tgs.push(tg('✅ Đã trở lại BÌNH THƯỜNG.' + info + summary + '\\nNode-RED đã gửi lệnh tắt quạt.'));\n            cmds.push(cmd('OFF'));\n            evs.push(ev('ok', 'Trở lại BÌNH THƯỜNG' + infoShort + summaryShort + ' → gửi lệnh tắt quạt'));\n        }\n    } else if (level === 2) {\n        // 4) NGUY HIỂM kéo dài: cập nhật đỉnh và nhắc lại định kỳ\n        const inc = flow.get('incident');\n        if (inc) {\n            inc.peakGas = Math.max(inc.peakGas, gas);\n            inc.peakTemp = Math.max(inc.peakTemp, temp);\n            if (now - inc.lastRemind >= REMIND_MS) {\n                inc.lastRemind = now;\n                const sec = Math.round((now - inc.start) / 1000);\n                tgs.push(tg('⏰ NHẮC LẠI: sự cố NGUY HIỂM đã kéo dài ' + sec +\n                            ' giây, chưa trở lại bình thường.\\nKhí: ' + gas + ' | Nhiệt độ: ' + temp + '°C'));\n                evs.push(ev('alert', 'NHẮC LẠI: sự cố NGUY HIỂM kéo dài ' + sec + ' giây, chưa xử lý xong'));\n            }\n            flow.set('incident', inc);\n        }\n    }\n}\n\n// Ngõ ra: 1 = Telegram, 2 = lệnh MQTT, 3 = Dashboard web, 4 = tín hiệu \"còn sống\" cho watchdog\nfor (const m of tgs)  node.send([m, null, null, null]);\nfor (const m of cmds) node.send([null, m, null, null]);\nfor (const m of evs)  node.send([null, null, m, null]);\n\nnode.status({ fill: ['green', 'yellow', 'red'][level], shape: 'dot',\n              text: NAMES[level] + ' | G=' + gas + ' T=' + temp });\n\nreturn [null, null,\n        { payload: { type: 'data', gas: gas, temp: temp, thr: thr, level: level } },\n        { payload: 'data' }];\n",
+        "outputs": 4,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 420,
+        "y": 300,
+        "wires": [
+            [
+                "tg_sender_v2"
+            ],
+            [
+                "mqtt_out_v2"
+            ],
+            [
+                "fn_feed_v2"
+            ],
+            [
+                "wd_trigger"
+            ]
+        ]
+    },
+    {
+        "id": "wd_trigger",
+        "type": "trigger",
+        "z": "tab_v2",
+        "name": "Watchdog 15s",
+        "op1": "",
+        "op2": "offline",
+        "op1type": "nul",
+        "op2type": "str",
+        "duration": "15",
+        "extend": true,
+        "overrideDelay": false,
+        "units": "s",
+        "reset": "",
+        "bytopic": "all",
+        "topic": "topic",
+        "outputs": 1,
+        "x": 700,
+        "y": 400,
+        "wires": [
+            [
+                "fn_offline_v2"
+            ]
+        ]
+    },
+    {
+        "id": "fn_offline_v2",
+        "type": "function",
+        "z": "tab_v2",
+        "name": "Bao mat ket noi",
+        "func": "// ===== Tình huống bất thường: mất dữ liệu từ thiết bị (watchdog 15 giây) =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nif (flow.get('deviceOffline') === true) return null;   // đã báo rồi, không báo lặp\nflow.set('deviceOffline', true);\nconst stamp = new Date().toLocaleString('vi-VN');\nnode.send([null, { payload: { type: 'log', kind: 'alert', text: 'MẤT KẾT NỐI THIẾT BỊ: không nhận dữ liệu quá 15 giây → gửi Telegram' } }]);\nreturn [\n    { payload: { chatId: CHAT_ID, type: 'message',\n        content: '⚠️ MẤT KẾT NỐI THIẾT BỊ\\nESP32 không gửi dữ liệu quá 15 giây (mất mạng hoặc lỗi cảm biến).\\nThời gian: ' + stamp +\n                 '\\nNếu thiết bị chỉ mất mạng, đèn/còi/quạt tại chỗ vẫn hoạt động theo ngưỡng trên ESP32.' } },\n    { payload: { type: 'online', online: false } }\n];\n",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 930,
+        "y": 400,
+        "wires": [
+            [
+                "tg_sender_v2"
+            ],
+            [
+                "fn_feed_v2"
+            ]
+        ]
+    },
+    {
+        "id": "tg_sender_v2",
+        "type": "telegram sender",
+        "z": "tab_v2",
+        "name": "Telegram sender",
+        "bot": "942df3873e68f8d2",
+        "haserroroutput": false,
+        "outputs": 1,
+        "x": 1000,
+        "y": 200,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "tg_rx_v2",
+        "type": "telegram receiver",
+        "z": "tab_v2",
+        "name": "Nhan lenh Telegram",
+        "bot": "942df3873e68f8d2",
+        "saveDataDir": "",
+        "filterCommands": false,
+        "hasinput": false,
+        "inputs": 0,
+        "handleallupdates": false,
+        "handleprocessupdates": false,
+        "x": 170,
+        "y": 560,
+        "wires": [
+            [
+                "fn_tgcmd_v2"
+            ],
+            []
+        ]
+    },
+    {
+        "id": "fn_tgcmd_v2",
+        "type": "function",
+        "z": "tab_v2",
+        "name": "Dieu khien qua Telegram",
+        "func": "// ===== Điều khiển hai chiều qua Telegram =====\nconst CHAT_ID = Number(env.get('CHAT_ID'));\nconst p = msg.payload || {};\nif (p.type !== 'message' || typeof p.content !== 'string') return null;\n\n// Chỉ người quản lý (đúng chat ID) mới được điều khiển\nif (Number(p.chatId) !== CHAT_ID) {\n    return [{ payload: { chatId: p.chatId, type: 'message', content: '⛔ Bạn không có quyền điều khiển hệ thống này.' } }, null];\n}\n\nconst text = p.content.trim().toLowerCase().replace(/_/g, ' ').replace(/@\\w+/, '').trim();\nconst NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\nconst reply = (t, command) => [{ payload: { chatId: CHAT_ID, type: 'message', content: t } }, command || null];\n\nif (text === '/status') {\n    const level = flow.get('level');\n    if (level === undefined) return reply('Chưa nhận được dữ liệu từ thiết bị.');\n    const relay = (level === 2 || flow.get('relayCmd') === 'ON') ? 'BẬT' : 'TẮT';\n    const online = flow.get('deviceOffline') === true ? 'MẤT KẾT NỐI' : 'Hoạt động';\n    return reply('📊 TRẠNG THÁI HỆ THỐNG\\nThiết bị: ' + online + '\\nMức: ' + NAMES[level] +\n                 '\\nKhí: ' + flow.get('gas') + '\\nNhiệt độ: ' + flow.get('temp') + '°C\\nQuạt hút: ' + relay +\n                 '\\nSố sự cố đã ghi nhận: ' + (flow.get('incidentCount') || 0));\n}\nif (text === '/quat on') {\n    return reply('🌀 Đã gửi lệnh BẬT quạt hút.', { topic: 'iot/labhoachat/cmd/relay', payload: 'ON' });\n}\nif (text === '/quat off') {\n    const danger = flow.get('level') === 2;\n    return reply(danger ? '⚠️ Đang ở mức NGUY HIỂM nên ESP32 vẫn giữ quạt BẬT để đảm bảo an toàn (lệnh tắt đã gửi, sẽ có hiệu lực khi hết nguy hiểm).'\n                        : '🌀 Đã gửi lệnh TẮT quạt hút.',\n                 { topic: 'iot/labhoachat/cmd/relay', payload: 'OFF' });\n}\nif (text === '/tatcoi') {\n    return reply('🔕 Đã gửi lệnh tắt còi tạm thời.', { topic: 'iot/labhoachat/cmd/silence', payload: '1' });\n}\nif (text === '/help' || text === '/start') {\n    return reply('Các lệnh:\\n/status — xem trạng thái\\n/quat_on — bật quạt\\n/quat_off — tắt quạt\\n/tatcoi — tắt còi tạm thời\\n/help — danh sách lệnh');\n}\nreturn reply('Lệnh không hợp lệ. Gõ /help để xem danh sách lệnh.');\n",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 420,
+        "y": 560,
+        "wires": [
+            [
+                "tg_sender_v2"
+            ],
+            [
+                "mqtt_out_v2"
+            ]
+        ]
+    },
+    {
+        "id": "mqtt_out_v2",
+        "type": "mqtt out",
+        "z": "tab_v2",
+        "name": "Gui lenh xuong ESP32",
+        "topic": "",
+        "qos": "0",
+        "retain": "false",
+        "respTopic": "",
+        "contentType": "",
+        "userProps": "",
+        "correl": "",
+        "expiry": "",
+        "broker": "a44ac1cfcad1a249",
+        "x": 1010,
+        "y": 260,
+        "wires": []
+    },
+    {
+        "id": "http_in_v2",
+        "type": "http in",
+        "z": "tab_v2",
+        "name": "",
+        "url": "/dashboard",
+        "method": "get",
+        "upload": false,
+        "swaggerDoc": "",
+        "x": 170,
+        "y": 760,
+        "wires": [
+            [
+                "tpl_v2"
+            ]
+        ]
+    },
+    {
+        "id": "tpl_v2",
+        "type": "template",
+        "z": "tab_v2",
+        "name": "Trang Dashboard (HTML)",
+        "field": "payload",
+        "fieldType": "msg",
+        "format": "html",
+        "syntax": "plain",
+        "template": "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Cảnh báo an toàn hóa chất</title>\n<style>\n*{box-sizing:border-box;-webkit-box-sizing:border-box}\nhtml,body{margin:0;padding:0;width:100%}\nbody{background:#0b1220;background:-webkit-linear-gradient(top,#0b1220,#101c36);background:linear-gradient(180deg,#0b1220 0%,#101c36 100%);\n     color:#e6edf7;font-family:\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;min-height:100%}\n.wrap{width:100%;padding:12px 24px 20px 24px}\n.top{height:70px;overflow:hidden}\n.top h1{margin:0;font-size:24px;letter-spacing:.6px;float:left;line-height:30px;padding-top:8px;font-weight:700}\n.top .sub{color:#8ea0bf;font-size:13px;font-weight:400;letter-spacing:0;margin-top:2px}\n.chips{float:right;line-height:70px}\n.chip{display:inline-block;padding:7px 14px;border-radius:20px;font-size:13px;margin-left:8px;background:#16223c;border:1px solid #243357;line-height:16px}\n.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:#64748b}\n.chip.on .dot{background:#22c55e}\n.chip.bad .dot{background:#ef4444}\n.banner{margin:4px 0 8px 0;padding:16px 26px;border-radius:16px;font-size:30px;font-weight:800;letter-spacing:.5px}\n.banner small{display:block;font-size:14px;font-weight:400;opacity:.92;margin-top:4px;letter-spacing:0}\n.lv0{background:#14532d;background:-webkit-linear-gradient(left,#14532d,#166534);background:linear-gradient(90deg,#14532d,#15803d);border:1px solid #22c55e}\n.lv1{background:#78350f;background:-webkit-linear-gradient(left,#78350f,#92400e);background:linear-gradient(90deg,#78350f,#b45309);border:1px solid #f59e0b}\n.lv2{background:#7f1d1d;background:-webkit-linear-gradient(left,#7f1d1d,#991b1b);background:linear-gradient(90deg,#7f1d1d,#b91c1c);border:1px solid #ef4444;\n     -webkit-animation:pulse 1.2s infinite;animation:pulse 1.2s infinite}\n.lvx{background:#3b2a16;background:-webkit-linear-gradient(left,#3b2a16,#4a3216);background:linear-gradient(90deg,#3b2a16,#5a3b12);border:1px solid #fb923c}\n@-webkit-keyframes pulse{0%{-webkit-box-shadow:0 0 0 0 rgba(239,68,68,.55)}70%{-webkit-box-shadow:0 0 0 16px rgba(239,68,68,0)}100%{-webkit-box-shadow:0 0 0 0 rgba(239,68,68,0)}}\n@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(239,68,68,.55)}70%{box-shadow:0 0 0 16px rgba(239,68,68,0)}100%{box-shadow:0 0 0 0 rgba(239,68,68,0)}}\n.row{margin:0 -8px}\n.row:after{content:\"\";display:table;clear:both}\n.col{float:left;padding:8px}\n.c25{width:25%}.c50{width:50%}.c100{width:100%}\n.card{background:#111a2e;border:1px solid #1f2b45;border-radius:14px;padding:14px 18px 16px 18px;height:100%}\n.card h3{overflow:hidden;margin:0 0 6px 0;font-size:12px;letter-spacing:1.4px;color:#8ea0bf;text-transform:uppercase;font-weight:600}\n.h260{height:262px}\n.gauge{display:block;width:100%;max-width:330px;margin:0 auto}\n.gsub{text-align:center;font-size:12px;color:#8ea0bf;margin-top:2px}\n.fanbox{text-align:center}\n.fan{display:block;width:120px;height:120px;margin:6px auto 4px auto}\n.fan .blades{fill:#475569}\n.fan.on .blades{fill:#38bdf8;-webkit-animation:spin .9s linear infinite;animation:spin .9s linear infinite;-webkit-transform-origin:50px 50px;transform-origin:50px 50px}\n@-webkit-keyframes spin{from{-webkit-transform:rotate(0deg)}to{-webkit-transform:rotate(360deg)}}\n@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}\n.fantext{font-size:22px;font-weight:800;letter-spacing:.8px;color:#64748b}\n.fan.on + .fantext{color:#38bdf8}\n.btn{display:block;width:100%;padding:11px 10px;margin:0 0 9px 0;border:0;border-radius:10px;font-size:15px;font-weight:700;color:#fff;cursor:pointer;letter-spacing:.3px}\n.btn:active{opacity:.8}\n.b-on{background:#16a34a}.b-off{background:#475569}.b-mute{background:#d97706}\n.meta{font-size:12.5px;color:#8ea0bf;line-height:20px;margin-top:2px}\n.meta b{color:#e6edf7}\n.chart{width:100%;height:210px}\n.filters{float:right;text-transform:none;letter-spacing:0}\n.fbtn{display:inline-block;margin-left:6px;padding:4px 12px;border-radius:14px;font-size:12px;border:1px solid #243357;background:#16223c;color:#8ea0bf;cursor:pointer}\n.fbtn.act{background:#1d4ed8;border-color:#3b82f6;color:#fff}\n#log{height:215px;overflow-y:auto;background:#0a1020;border:1px solid #1a2542;border-radius:10px;padding:8px 12px;font-family:Consolas,\"Courier New\",monospace;font-size:13px;line-height:21px}\n.ln{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.ln .t{color:#64748b;margin-right:10px}\n.ln .tag{display:inline-block;min-width:62px;text-align:center;font-size:11px;font-weight:700;border-radius:4px;padding:0 6px;margin-right:10px;line-height:17px}\n.k-data .tag{background:#1e293b;color:#94a3b8}.k-data .m{color:#94a3b8}\n.k-status .tag{background:#164e63;color:#67e8f9}.k-status .m{color:#67e8f9}\n.k-cmd .tag{background:#4c1d95;color:#c4b5fd}.k-cmd .m{color:#c4b5fd}\n.k-info .tag{background:#1e293b;color:#cbd5e1}.k-info .m{color:#cbd5e1}\n.k-ok .tag{background:#14532d;color:#86efac}.k-ok .m{color:#86efac}\n.k-warn .tag{background:#78350f;color:#fcd34d}.k-warn .m{color:#fcd34d}\n.k-alert .tag{background:#7f1d1d;color:#fca5a5}.k-alert .m{color:#fca5a5;font-weight:600}\n.foot{text-align:center;color:#51627f;font-size:12px;margin-top:10px}\n#toast{position:fixed;right:24px;bottom:24px;background:#1e293b;border:1px solid #334155;color:#e2e8f0;padding:10px 18px;border-radius:10px;font-size:14px;display:none}\n@media (max-width:1100px){.c25{width:50%}.c50{width:100%}.banner{font-size:24px}}\n@media (max-width:640px){.c25{width:100%}.top{height:auto}.chips{float:none;line-height:40px}.top h1{float:none;font-size:18px}}\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n\n  <div class=\"top\">\n    <h1>HỆ THỐNG CẢNH BÁO AN TOÀN HÓA CHẤT\n      <div class=\"sub\">Giám sát khí độc &amp; nhiệt độ theo thời gian thực &bull; ESP32 (Wokwi) &rarr; MQTT &rarr; Node-RED</div></h1>\n    <div class=\"chips\">\n      <span class=\"chip bad\" id=\"chipLink\"><span class=\"dot\"></span><span id=\"linkText\">Dashboard: đang kết nối</span></span>\n      <span class=\"chip bad\" id=\"chipDev\"><span class=\"dot\"></span><span id=\"devText\">Thiết bị: chờ dữ liệu</span></span>\n      <span class=\"chip\" id=\"clock\">--:--:--</span>\n    </div>\n  </div>\n\n  <div id=\"banner\" class=\"banner lvx\"><span id=\"bannerText\">ĐANG CHỜ DỮ LIỆU...</span><small id=\"bannerSub\">Chưa nhận được dữ liệu từ thiết bị</small></div>\n\n  <div class=\"row\">\n    <div class=\"col c25\"><div class=\"card h260\">\n      <h3>Nồng độ khí (ADC)</h3>\n      <svg class=\"gauge\" viewBox=\"0 0 200 124\">\n        <path d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#1e2a47\" stroke-width=\"16\" stroke-linecap=\"round\"/>\n        <path id=\"gGasArc\" d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#22c55e\" stroke-width=\"16\" stroke-linecap=\"round\" stroke-dasharray=\"0 251.33\"/>\n        <text id=\"gGasVal\" x=\"100\" y=\"90\" text-anchor=\"middle\" font-size=\"36\" font-weight=\"700\" fill=\"#e6edf7\">--</text>\n        <text x=\"20\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">0</text>\n        <text x=\"180\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">4095</text>\n      </svg>\n      <div class=\"gsub\" id=\"gasSub\">Ngưỡng: --</div>\n    </div></div>\n\n    <div class=\"col c25\"><div class=\"card h260\">\n      <h3>Nhiệt độ</h3>\n      <svg class=\"gauge\" viewBox=\"0 0 200 124\">\n        <path d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#1e2a47\" stroke-width=\"16\" stroke-linecap=\"round\"/>\n        <path id=\"gTempArc\" d=\"M20 100 A80 80 0 0 1 180 100\" fill=\"none\" stroke=\"#22c55e\" stroke-width=\"16\" stroke-linecap=\"round\" stroke-dasharray=\"0 251.33\"/>\n        <text id=\"gTempVal\" x=\"100\" y=\"90\" text-anchor=\"middle\" font-size=\"36\" font-weight=\"700\" fill=\"#e6edf7\">--</text>\n        <text x=\"20\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">0°C</text>\n        <text x=\"180\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"#64748b\">60°C</text>\n      </svg>\n      <div class=\"gsub\">Chú ý &ge; 30°C &bull; Nguy hiểm &gt; 35°C</div>\n    </div></div>\n\n    <div class=\"col c25\"><div class=\"card h260 fanbox\">\n      <h3 style=\"text-align:left\">Quạt hút (Relay)</h3>\n      <svg id=\"fan\" class=\"fan\" viewBox=\"0 0 100 100\">\n        <g class=\"blades\">\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\"/>\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\" transform=\"rotate(90 50 50)\"/>\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\" transform=\"rotate(180 50 50)\"/>\n          <ellipse cx=\"50\" cy=\"27\" rx=\"10\" ry=\"23\" transform=\"rotate(270 50 50)\"/>\n        </g>\n        <circle cx=\"50\" cy=\"50\" r=\"9\" fill=\"#0b1220\" stroke=\"#94a3b8\" stroke-width=\"2\"/>\n      </svg>\n      <div class=\"fantext\" id=\"fanText\">--</div>\n    </div></div>\n\n    <div class=\"col c25\"><div class=\"card h260\">\n      <h3>Điều khiển từ xa</h3>\n      <button class=\"btn b-on\" id=\"btnOn\">Bật quạt</button>\n      <button class=\"btn b-off\" id=\"btnOff\">Tắt quạt</button>\n      <button class=\"btn b-mute\" id=\"btnMute\">Tắt còi tạm thời</button>\n      <div class=\"meta\">Sự cố đã ghi nhận: <b id=\"incCount\">0</b> &nbsp;&bull;&nbsp; Cập nhật: <b id=\"lastAge\">--</b></div>\n    </div></div>\n  </div>\n\n  <div class=\"row\">\n    <div class=\"col c50\"><div class=\"card\"><h3>Diễn biến nồng độ khí</h3><div id=\"chartGas\" class=\"chart\"></div></div></div>\n    <div class=\"col c50\"><div class=\"card\"><h3>Diễn biến nhiệt độ</h3><div id=\"chartTemp\" class=\"chart\"></div></div></div>\n  </div>\n\n  <div class=\"row\">\n    <div class=\"col c100\"><div class=\"card\">\n      <h3>Nhật ký hệ thống\n        <span class=\"filters\"><span class=\"fbtn act\" id=\"fAll\">Tất cả</span><span class=\"fbtn\" id=\"fEvt\">Chỉ sự kiện</span></span>\n      </h3>\n      <div id=\"log\"></div>\n    </div></div>\n  </div>\n\n  <div class=\"foot\">Đồ án IoT &bull; Dương Huỳnh Gia Bảo &ndash; Phạm Hoàng Nguyên &bull; GVHD: ThS. Võ Hoàng Hải</div>\n</div>\n<div id=\"toast\"></div>\n\n<script>\n(function () {\n  var $ = function (id) { return document.getElementById(id); };\n  var NAMES = ['BÌNH THƯỜNG', 'CHÚ Ý', 'NGUY HIỂM'];\n  var ICONS = ['\\u2705', '\\u26A0\\uFE0F', '\\uD83D\\uDEA8'];\n  var SUBS = ['Mọi chỉ số nằm trong ngưỡng an toàn',\n              'Chỉ số đang tăng cao — quạt thông gió đã được bật sớm',\n              'Vượt ngưỡng nguy hiểm — còi, đèn cảnh báo và quạt hút đang hoạt động'];\n  var COL = ['#22c55e', '#f59e0b', '#ef4444'];\n  var TAG = { data: 'DỮ LIỆU', status: 'TRẠNG THÁI', cmd: 'LỆNH', info: 'INFO', ok: 'BÌNH THƯỜNG', warn: 'CHÚ Ý', alert: 'CẢNH BÁO' };\n  var MAXH = 300, MAXL = 500, STALE_MS = 15000;\n  var S = { ws: null, last: null, lastRecv: 0, devOnline: true, hist: [], logs: [], filter: 'all' };\n\n  function pad(n) { return n < 10 ? '0' + n : '' + n; }\n  function hms(ts) { var d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }\n  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }\n  function cls(id, c) { $(id).setAttribute('class', c); }\n\n  /* ---------- kết nối ---------- */\n  function setLink(ok) {\n    cls('chipLink', 'chip ' + (ok ? 'on' : 'bad'));\n    $('linkText').textContent = ok ? 'Dashboard: LIVE' : 'Dashboard: mất kết nối, đang thử lại...';\n  }\n  function connect() {\n    var proto = (location.protocol === 'https:') ? 'wss://' : 'ws://';\n    var ws = new WebSocket(proto + location.host + '/ws/canhbao');\n    S.ws = ws;\n    ws.onopen = function () { setLink(true); ws.send(JSON.stringify({ cmd: 'hello' })); };\n    ws.onmessage = function (e) { var m; try { m = JSON.parse(e.data); } catch (x) { return; } handle(m); };\n    ws.onclose = function () { setLink(false); setTimeout(connect, 2000); };\n    ws.onerror = function () { try { ws.close(); } catch (x) {} };\n  }\n  function send(obj, label) {\n    if (S.ws && S.ws.readyState === 1) { S.ws.send(JSON.stringify(obj)); toast('Đã gửi lệnh: ' + label); }\n    else { toast('Chưa kết nối tới Node-RED'); }\n  }\n  function toast(t) {\n    var el = $('toast'); el.textContent = t; el.style.display = 'block';\n    clearTimeout(toast.h); toast.h = setTimeout(function () { el.style.display = 'none'; }, 2200);\n  }\n\n  /* ---------- xử lý bản tin ---------- */\n  function handle(m) {\n    if (m.t === 'snap') {\n      S.hist = m.hist || []; S.logs = m.logs || [];\n      if (m.last) { S.devOnline = (m.last.online !== false); S.lastRecv = Date.now() - Math.max(0, (m.now || Date.now()) - m.last.ts); applyData(m.last); }\n      rebuildLog(); renderCharts();\n    } else if (m.t === 'data') {\n      S.hist.push({ ts: m.ts, gas: m.gas, temp: m.temp });\n      while (S.hist.length > MAXH) S.hist.shift();\n      S.devOnline = true; S.lastRecv = Date.now();\n      applyData(m); renderCharts();\n    } else if (m.t === 'log') {\n      S.logs.push(m); while (S.logs.length > MAXL) S.logs.shift();\n      appendLog(m);\n    } else if (m.t === 'online') {\n      S.devOnline = m.online; refreshBanner();\n    }\n  }\n\n  /* ---------- đồng hồ đo ---------- */\n  function setGauge(p, val, max, warn, danger, txt) {\n    var L = 251.33, f = Math.max(0, Math.min(1, val / max));\n    var c = val > danger ? COL[2] : (val >= warn ? COL[1] : COL[0]);\n    $(p + 'Arc').setAttribute('stroke-dasharray', (f * L).toFixed(1) + ' ' + L);\n    $(p + 'Arc').setAttribute('stroke', c);\n    $(p + 'Val').textContent = txt;\n    $(p + 'Val').setAttribute('fill', c);\n  }\n  function applyData(d) {\n    S.last = d;\n    var thr = d.thr || 2000;\n    setGauge('gGas', d.gas, 4095, thr * 0.75, thr, String(Math.round(d.gas)));\n    setGauge('gTemp', d.temp, 60, 30, 35, Number(d.temp).toFixed(1) + '\\u00B0');\n    $('gasSub').innerHTML = 'Chú ý &ge; ' + Math.round(thr * 0.75) + ' &bull; Nguy hiểm &gt; ' + thr;\n    cls('fan', 'fan' + (d.relay ? ' on' : ''));\n    $('fanText').textContent = d.relay ? 'ĐANG CHẠY' : 'ĐÃ TẮT';\n    $('incCount').textContent = d.incidents || 0;\n    refreshBanner();\n  }\n  function isOffline() { return !S.devOnline || !S.last || (Date.now() - S.lastRecv) > STALE_MS; }\n  function refreshBanner() {\n    var b = $('banner');\n    if (!S.last) {\n      b.setAttribute('class', 'banner lvx');\n      $('bannerText').textContent = 'ĐANG CHỜ DỮ LIỆU...';\n      $('bannerSub').textContent = 'Chưa nhận được dữ liệu từ thiết bị';\n      cls('chipDev', 'chip bad'); $('devText').textContent = 'Thiết bị: chờ dữ liệu';\n      return;\n    }\n    if (isOffline()) {\n      b.setAttribute('class', 'banner lvx');\n      $('bannerText').textContent = '\\uD83D\\uDFE0 MẤT KẾT NỐI THIẾT BỊ';\n      $('bannerSub').textContent = 'ESP32 không gửi dữ liệu quá 15 giây — số liệu hiển thị là lần đo cuối lúc ' + hms(S.last.ts);\n      cls('chipDev', 'chip bad'); $('devText').textContent = 'Thiết bị: MẤT KẾT NỐI';\n      return;\n    }\n    var lv = S.last.level || 0;\n    b.setAttribute('class', 'banner lv' + lv);\n    $('bannerText').textContent = ICONS[lv] + ' ' + NAMES[lv];\n    $('bannerSub').textContent = SUBS[lv];\n    cls('chipDev', 'chip on'); $('devText').textContent = 'Thiết bị: ONLINE';\n  }\n\n  /* ---------- biểu đồ ---------- */\n  function drawChart(id, key, color, ymax, thr, thrLabel, gid) {\n    var el = $(id), w = Math.max(320, el.clientWidth || 600), h = 210;\n    var L = 46, R = 14, T = 12, B = 24, iw = w - L - R, ih = h - T - B, i, y;\n    var data = S.hist, n = data.length;\n    var s = '<svg width=\"' + w + '\" height=\"' + h + '\" viewBox=\"0 0 ' + w + ' ' + h + '\">';\n    s += '<defs><linearGradient id=\"' + gid + '\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"' + color + '\" stop-opacity=\"0.35\"/><stop offset=\"100%\" stop-color=\"' + color + '\" stop-opacity=\"0\"/></linearGradient></defs>';\n    for (i = 0; i <= 4; i++) {\n      y = T + ih * i / 4;\n      s += '<line x1=\"' + L + '\" y1=\"' + y + '\" x2=\"' + (w - R) + '\" y2=\"' + y + '\" stroke=\"#1d2a47\" stroke-width=\"1\"/>';\n      s += '<text x=\"' + (L - 7) + '\" y=\"' + (y + 4) + '\" text-anchor=\"end\" font-size=\"11\" fill=\"#7d8fb0\">' + Math.round(ymax * (1 - i / 4)) + '</text>';\n    }\n    if (n > 1) {\n      var t0 = data[0].ts, t1 = data[n - 1].ts, span = Math.max(1, t1 - t0), pts = [], x, v;\n      for (i = 0; i < n; i++) {\n        x = L + iw * (data[i].ts - t0) / span;\n        v = Math.max(0, Math.min(ymax, data[i][key]));\n        pts.push(x.toFixed(1) + ',' + (T + ih * (1 - v / ymax)).toFixed(1));\n      }\n      s += '<path d=\"M' + L + ',' + (T + ih) + ' L' + pts.join(' L') + ' L' + (L + iw) + ',' + (T + ih) + ' Z\" fill=\"url(#' + gid + ')\"/>';\n      s += '<polyline points=\"' + pts.join(' ') + '\" fill=\"none\" stroke=\"' + color + '\" stroke-width=\"2.2\" stroke-linejoin=\"round\"/>';\n      var lp = pts[pts.length - 1].split(',');\n      s += '<circle cx=\"' + lp[0] + '\" cy=\"' + lp[1] + '\" r=\"4\" fill=\"' + color + '\"/>';\n      s += '<text x=\"' + L + '\" y=\"' + (h - 6) + '\" font-size=\"11\" fill=\"#7d8fb0\">' + hms(t0) + '</text>';\n      s += '<text x=\"' + (w - R) + '\" y=\"' + (h - 6) + '\" text-anchor=\"end\" font-size=\"11\" fill=\"#7d8fb0\">' + hms(t1) + '</text>';\n    } else {\n      s += '<text x=\"' + (w / 2) + '\" y=\"' + (h / 2) + '\" text-anchor=\"middle\" font-size=\"14\" fill=\"#64748b\">Chưa đủ dữ liệu</text>';\n    }\n    if (thr) {\n      y = T + ih * (1 - Math.min(thr, ymax) / ymax);\n      s += '<line x1=\"' + L + '\" y1=\"' + y + '\" x2=\"' + (w - R) + '\" y2=\"' + y + '\" stroke=\"#ef4444\" stroke-width=\"1.4\" stroke-dasharray=\"6 4\"/>';\n      s += '<text x=\"' + (w - R - 4) + '\" y=\"' + (y - 5) + '\" text-anchor=\"end\" font-size=\"11\" fill=\"#f87171\">' + thrLabel + '</text>';\n    }\n    el.innerHTML = s + '</svg>';\n  }\n  function renderCharts() {\n    var thr = (S.last && S.last.thr) ? S.last.thr : 2000;\n    drawChart('chartGas', 'gas', '#38bdf8', 4095, thr, 'Ngưỡng nguy hiểm ' + thr, 'gG');\n    drawChart('chartTemp', 'temp', '#fb923c', 60, 35, 'Ngưỡng nguy hiểm 35\\u00B0C', 'gT');\n  }\n\n  /* ---------- nhật ký ---------- */\n  function visible(r) { return S.filter === 'all' || r.kind !== 'data'; }\n  function lineHtml(r) {\n    return '<div class=\"ln k-' + r.kind + '\"><span class=\"t\">' + hms(r.ts) + '</span><span class=\"tag\">' + (TAG[r.kind] || 'INFO') + '</span><span class=\"m\">' + esc(r.text) + '</span></div>';\n  }\n  function rebuildLog() {\n    var el = $('log'), html = '', i;\n    for (i = 0; i < S.logs.length; i++) if (visible(S.logs[i])) html += lineHtml(S.logs[i]);\n    el.innerHTML = html; el.scrollTop = el.scrollHeight;\n  }\n  function appendLog(r) {\n    if (!visible(r)) return;\n    var el = $('log'), atBottom = (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 40);\n    el.insertAdjacentHTML('beforeend', lineHtml(r));\n    while (el.childNodes.length > MAXL) el.removeChild(el.firstChild);\n    if (atBottom) el.scrollTop = el.scrollHeight;\n  }\n  function setFilter(f) {\n    S.filter = f; cls('fAll', 'fbtn' + (f === 'all' ? ' act' : '')); cls('fEvt', 'fbtn' + (f === 'evt' ? ' act' : ''));\n    rebuildLog();\n  }\n\n  /* ---------- sự kiện giao diện ---------- */\n  $('btnOn').onclick = function () { send({ cmd: 'relay', v: 'ON' }, 'BẬT quạt'); };\n  $('btnOff').onclick = function () { send({ cmd: 'relay', v: 'OFF' }, 'TẮT quạt'); };\n  $('btnMute').onclick = function () { send({ cmd: 'silence' }, 'tắt còi'); };\n  $('fAll').onclick = function () { setFilter('all'); };\n  $('fEvt').onclick = function () { setFilter('evt'); };\n  window.onresize = function () { renderCharts(); };\n\n  setInterval(function () {\n    var d = new Date(); $('clock').textContent = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '  ' + pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear();\n    if (S.last) {\n      var age = Math.round((Date.now() - S.lastRecv) / 1000);\n      $('lastAge').textContent = age <= 1 ? 'vừa xong' : age + ' giây trước';\n      refreshBanner();\n    }\n  }, 1000);\n\n  setLink(false);\n  renderCharts();\n  connect();\n})();\n</script>\n</body>\n</html>\n",
+        "output": "str",
+        "x": 420,
+        "y": 760,
+        "wires": [
+            [
+                "http_resp_v2"
+            ]
+        ]
+    },
+    {
+        "id": "http_resp_v2",
+        "type": "http response",
+        "z": "tab_v2",
+        "name": "",
+        "statusCode": "200",
+        "headers": {
+            "Content-Type": "text/html; charset=utf-8"
+        },
+        "x": 680,
+        "y": 760,
+        "wires": []
+    },
+    {
+        "id": "ws_in_v2",
+        "type": "websocket in",
+        "z": "tab_v2",
+        "name": "Trang Dashboard gui len",
+        "server": "ws_cfg_v2",
+        "client": "",
+        "x": 170,
+        "y": 860,
+        "wires": [
+            [
+                "fn_wsin_v2"
+            ]
+        ]
+    },
+    {
+        "id": "fn_wsin_v2",
+        "type": "function",
+        "z": "tab_v2",
+        "name": "Dashboard: nhan yeu cau/lenh",
+        "func": "// ===== Dashboard web: nhận yêu cầu / lệnh từ trang =====\n// Ngõ ra 1: trả dữ liệu cho đúng trang vừa mở (giữ _session) | Ngõ ra 2: lệnh MQTT xuống ESP32\nlet p = msg.payload;\nif (typeof p === 'string') { try { p = JSON.parse(p); } catch (e) { return null; } }\nif (!p || typeof p !== 'object') return null;\n\nif (p.cmd === 'hello') {\n    const last = flow.get('last') || null;\n    return [{ _session: msg._session,\n              payload: { t: 'snap', now: Date.now(), last: last,\n                         hist: flow.get('hist') || [], logs: flow.get('logs') || [] } }, null];\n}\nif (p.cmd === 'relay' && (p.v === 'ON' || p.v === 'OFF')) {\n    return [null, { topic: 'iot/labhoachat/cmd/relay', payload: p.v }];\n}\nif (p.cmd === 'silence') {\n    return [null, { topic: 'iot/labhoachat/cmd/silence', payload: '1' }];\n}\nreturn null;\n",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 420,
+        "y": 860,
+        "wires": [
+            [
+                "ws_out_v2"
+            ],
+            [
+                "mqtt_out_v2"
+            ]
+        ]
+    },
+    {
+        "id": "fn_feed_v2",
+        "type": "function",
+        "z": "tab_v2",
+        "name": "Dashboard: cap du lieu",
+        "func": "// ===== Dashboard web: cấp dữ liệu (gom lịch sử + phát tới trang) =====\nconst MAXH = 300, MAXL = 500;\nconst p = msg.payload || {};\n\nif (p.type === 'data') {\n    const ts = Date.now();\n    const hist = flow.get('hist') || [];\n    hist.push({ ts: ts, gas: p.gas, temp: p.temp });\n    while (hist.length > MAXH) hist.shift();\n    flow.set('hist', hist);\n    const out = { t: 'data', ts: ts, gas: p.gas, temp: p.temp, thr: p.thr, level: p.level,\n                  online: true, relay: (p.level === 2 || flow.get('relayCmd') === 'ON'),\n                  incidents: flow.get('incidentCount') || 0 };\n    flow.set('last', out);\n    return { payload: out };\n}\nif (p.type === 'log') {\n    const rec = { t: 'log', ts: Date.now(), kind: p.kind || 'info', text: String(p.text) };\n    const logs = flow.get('logs') || [];\n    logs.push(rec);\n    while (logs.length > MAXL) logs.shift();\n    flow.set('logs', logs);\n    return { payload: rec };\n}\nif (p.type === 'online') {\n    const last = flow.get('last');\n    if (last) { last.online = p.online; flow.set('last', last); }\n    return { payload: { t: 'online', online: p.online } };\n}\nreturn null;\n",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 700,
+        "y": 300,
+        "wires": [
+            [
+                "ws_out_v2"
+            ]
+        ]
+    },
+    {
+        "id": "ws_out_v2",
+        "type": "websocket out",
+        "z": "tab_v2",
+        "name": "Phat toi Dashboard",
+        "server": "ws_cfg_v2",
+        "client": "",
+        "x": 990,
+        "y": 860,
+        "wires": []
+    },
+    {
+        "id": "a44ac1cfcad1a249",
+        "type": "mqtt-broker",
+        "name": "",
+        "broker": "487ff5f4be0944f28e675bef938208c7.s1.eu.hivemq.cloud",
+        "port": "8883",
+        "tls": "fff83a7b1fb96676",
+        "clientid": "nodered_labhoachat",
+        "autoConnect": true,
+        "usetls": true,
+        "protocolVersion": 4,
+        "keepalive": 60,
+        "cleansession": true,
+        "autoUnsubscribe": true,
+        "birthTopic": "",
+        "birthQos": "0",
+        "birthRetain": "false",
+        "birthPayload": "",
+        "birthMsg": {},
+        "closeTopic": "",
+        "closeQos": "0",
+        "closeRetain": "false",
+        "closePayload": "",
+        "closeMsg": {},
+        "willTopic": "",
+        "willQos": "0",
+        "willRetain": "false",
+        "willPayload": "",
+        "willMsg": {},
+        "userProps": "",
+        "sessionExpiry": ""
+    },
+    {
+        "id": "942df3873e68f8d2",
+        "type": "telegram bot",
+        "botname": "sender",
+        "usernames": "",
+        "chatids": "8948430630",
+        "baseapiurl": "",
+        "testenvironment": false,
+        "updatemode": "polling",
+        "pollinterval": 300,
+        "usesocks": false,
+        "sockshost": "",
+        "socksprotocol": "socks5",
+        "socksport": 6667,
+        "socksusername": "anonymous",
+        "sockspassword": "",
+        "bothost": "",
+        "botpath": "",
+        "localbothost": "0.0.0.0",
+        "localbotport": 8443,
+        "publicbotport": 8443,
+        "privatekey": "",
+        "certificate": "",
+        "useselfsignedcertificate": false,
+        "sslterminated": false,
+        "verboselogging": false
+    },
+    {
+        "id": "ws_cfg_v2",
+        "type": "websocket-listener",
+        "path": "/ws/canhbao",
+        "wholemsg": "false"
+    },
+    {
+        "id": "fff83a7b1fb96676",
+        "type": "tls-config",
+        "name": "",
+        "certType": "files",
+        "cert": "",
+        "key": "",
+        "p12": "",
+        "p12name": "",
+        "ca": "",
+        "certname": "",
+        "keyname": "",
+        "caname": "",
+        "servername": "",
+        "verifyservercert": true,
+        "alpnprotocol": "",
+        "certEnv": "",
+        "keyEnv": "",
+        "caEnv": ""
+    },
+    {
+        "id": "1fab851055099680",
+        "type": "global-config",
+        "env": [],
+        "modules": {
+            "node-red-contrib-telegrambot": "19.0.2"
+        }
+    }
 ]
